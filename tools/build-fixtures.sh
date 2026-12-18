@@ -36,7 +36,12 @@ build() {
       echo ".zerofill __LFI_VM,__arena,_probe_arena,$size,14" >> "$tmp/layout.s"
     fi
     echo '.zerofill __LFI_HIGH,__guard,_probe_guard_high,0x4000,14' >> "$tmp/layout.s"
-    args+=("$tmp/layout.s")
+    echo "OBJECT_LAYOUT $name" >> "$report"
+    if ! xcrun --sdk "$platform" clang -target "$triple" -isysroot "$sdk" -c "$tmp/layout.s" -o "$tmp/layout.o" >>"$report" 2>&1; then
+      echo "ASSEMBLE_FAIL $name" | tee -a "$report"; tail -n 15 "$report" >&2; rm -rf "$f"; return 1
+    fi
+    xcrun otool -l "$tmp/layout.o" >> "$report"
+    args+=("$tmp/layout.o")
     if [[ "$guards" == yes ]]; then
       args+=("-Wl,-segprot,__LFI_LOW,---,---" "-Wl,-segprot,__LFI_HIGH,---,---")
     fi
@@ -60,7 +65,11 @@ build() {
 <key>CFBundleSupportedPlatforms</key><array><string>$supported</string></array>
 </dict></plist>
 PLIST
+  echo "LINKED_LAYOUT $name" >> "$report"
   xcrun otool -l "$f/$name" >>"$report"
+  xcrun nm -gU "$f/$name" >>"$report" 2>&1 || true
+  # Compact static diagnostics in CI stdout, including size before any dlopen.
+  xcrun otool -l "$f/$name" | awk '/^ *segname / { seg=$2 } /^ *vmsize / { printf "STATIC_SEG %s %s\n",seg,$2 }' | tee -a "$report"
   if [[ -n "$identity" ]]; then
     if ! codesign --force --sign "$identity" --timestamp=none "$f" >>"$report" 2>&1 ||
        ! codesign --verify --strict "$f" >>"$report" 2>&1; then
@@ -77,3 +86,4 @@ build Layout4G 0x100000000 yes || true
 build Layout4GPlain 0x100000000 no || true
 build LayoutChunks chunks yes || true
 build LayoutAlmost4G 0xffffc000 yes || true
+build LayoutFit4G 0xfffc0000 yes || true

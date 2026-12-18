@@ -7,6 +7,7 @@
 #include <mach/mach.h>
 #include <libkern/OSCacheControl.h>
 #include <mach-o/loader.h>
+#include <mach-o/dyld.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -48,12 +49,31 @@ void probe_framework(FILE *out, const char *dir, const char *name) {
     if (access(path, R_OK)) { PF("SKIP fixture absent (see fixture-build.log): %s", strerror(errno)); return; }
     void *h = dlopen(path, RTLD_LOCAL | RTLD_NOW);
     if (!h) { PF("DLOPEN_FAIL %s", dlerror()); return; }
+    PF("DLOPEN_HANDLE_OK");
     int (*fn)(void) = (int (*)(void))dlsym(h, "lfi_probe_return");
-    if (!fn) { PF("DLSYM_FAIL %s", dlerror()); dlclose(h); return; }
-    PF("DLOPEN_OK signed image result=%d (expected 42)", fn());
-    Dl_info di;
-    if (!dladdr((void *)fn, &di)) { PF("dladdr failed"); dlclose(h); return; }
-    const struct mach_header_64 *mh = di.dli_fbase;
+    const struct mach_header_64 *mh = NULL;
+    if (fn) {
+        PF("DLOPEN_OK signed image result=%d (expected 42)", fn());
+        Dl_info di;
+        if (dladdr((void *)fn, &di)) mh = di.dli_fbase;
+    } else {
+        const char *why=dlerror();
+        PF("DLSYM_FAIL %s",why?why:"unknown");
+    }
+    // Even when export lookup fails, inspect the image if dyld registered it.
+    if (!mh) {
+        char actual[4096],wanted[4096];
+        if (realpath(path,wanted)) {
+            for (uint32_t i=0;i<_dyld_image_count();i++) {
+                const char *image=_dyld_get_image_name(i);
+                if (image && realpath(image,actual) && !strcmp(actual,wanted)) {
+                    mh=(const struct mach_header_64 *)_dyld_get_image_header(i);
+                    PF("IMAGE_FOUND_WITHOUT_DLSYM"); break;
+                }
+            }
+        }
+    }
+    if (!mh) {PF("IMAGE_HEADER_UNAVAILABLE");dlclose(h);return;}
     if (mh->magic != MH_MAGIC_64) { PF("not native Mach-O 64"); dlclose(h); return; }
     uintptr_t slide = 0;
     const unsigned char *first = (const unsigned char *)(mh+1);
@@ -110,17 +130,17 @@ void probe_framework(FILE *out, const char *dir, const char *name) {
     PF("END framework=%s",name);
 }
 
-void probe_vm(FILE *out) {
+static void reserve_window(FILE *out,int require_alignment) {
     size_t page=(size_t)getpagesize();
-    size_t len=(size_t)(2*GIB4+2*page);
+    size_t len=(size_t)((require_alignment?2:1)*GIB4+2*page);
     PF("BEGIN VM reserve size=0x%zx page=%zu (PROT_NONE, not physical allocation)",len,page);
     void *p=mmap(NULL,len,PROT_NONE,MAP_PRIVATE|MAP_ANON,-1,0);
     if(p==MAP_FAILED){PF("MMAP_FAIL errno=%d %s",errno,strerror(errno));return;}
     uintptr_t base=(uintptr_t)p;
-    uintptr_t aligned=(base+page+GIB4-1)&~(GIB4-1);
+    uintptr_t aligned=require_alignment?((base+page+GIB4-1)&~(GIB4-1)):base+page;
     bool fits=aligned>=base+page && aligned+GIB4+page<=base+len;
-    PF("RESERVE_OK addr=0x%" PRIxPTR " aligned=0x%" PRIxPTR " fits=%s",
-       base,aligned,fits?"yes":"no");
+    PF("RESERVE_OK addr=0x%" PRIxPTR " candidate=0x%" PRIxPTR " fits=%s aligned=%s",
+       base,aligned,fits?"yes":"no",(aligned&(GIB4-1))?"no":"yes");
     if(fits){
         if(!mprotect((void *)aligned,page,PROT_READ|PROT_WRITE)){
             *(volatile unsigned char *)aligned=42;
@@ -132,6 +152,10 @@ void probe_vm(FILE *out) {
     }
     munmap(p,len);
     PF("END VM");
+}
+void probe_vm(FILE *out) {
+    reserve_window(out,0);
+    reserve_window(out,1);
 }
 
 /* Only the generated 64-bit little-endian ELF fixture is accepted. */
@@ -186,4 +210,78 @@ void probe_elf(FILE *out,const char *path,int copy,int execute) {
     }
     munmap(p,page);
     PF("END ELF");
+}
+
+/* Alternative to relying on dyld's random image base: can a page of our
+ * already signed, dyld-loaded Mach-O be mapped RX at an aligned location?
+ * No signature registration tricks, writable executable mappings, or patches.
+ * The only executed function is the same known two-instruction control. */
+void probe_signed_alias(FILE *out,const char *dir) {
+    PF("BEGIN signed Mach-O RX alias");
+#if defined(__aarch64__) && !defined(__arm64e__)
+    char path[4096];
+    if(snprintf(path,sizeof(path),"%s/Baseline.framework/Baseline",dir)>=(int)sizeof(path))return;
+    void *h=dlopen(path,RTLD_LOCAL|RTLD_NOW);
+    if(!h){PF("ALIAS_DLOPEN_FAIL %s",dlerror());return;}
+    void *fn=dlsym(h,"lfi_probe_return");
+    Dl_info di;
+    if(!fn || !dladdr(fn,&di)){PF("ALIAS_DLSYM_FAIL");dlclose(h);return;}
+    const struct mach_header_64 *mh=di.dli_fbase;
+    uint64_t off=(uintptr_t)fn-(uintptr_t)mh;
+    uint64_t text_bound=0;
+    if(mh->magic==MH_MAGIC_64){
+        const unsigned char *p=(const unsigned char *)(mh+1),*end=p+mh->sizeofcmds;
+        for(uint32_t i=0;i<mh->ncmds && (size_t)(end-p)>=sizeof(struct load_command);i++){
+            const struct load_command *lc=(const struct load_command *)p;
+            if(lc->cmdsize<sizeof(*lc)||lc->cmdsize>(size_t)(end-p))break;
+            if(lc->cmd==LC_SEGMENT_64&&lc->cmdsize>=sizeof(struct segment_command_64)){
+                const struct segment_command_64 *s=(const struct segment_command_64 *)p;
+                if(!strncmp(s->segname,"__TEXT",16)&&!s->fileoff)text_bound=s->filesize;
+            }
+            p+=lc->cmdsize;
+        }
+    }
+    int fd=open(path,O_RDONLY);
+    if(fd<0){PF("ALIAS_OPEN_FAIL %s",strerror(errno));dlclose(h);return;}
+    unsigned char code[8];
+    if(off>text_bound || text_bound-off<8 || pread(fd,code,8,(off_t)off)!=8 ||
+       u32le(code)!=0x52800540 || u32le(code+4)!=0xd65f03c0) {
+        PF("ALIAS_SKIP unexpected control function bytes or offset");
+        close(fd);dlclose(h);return;
+    }
+    size_t page=(size_t)getpagesize(),len=(size_t)(2*GIB4+2*page);
+    uint64_t file_page=off&~((uint64_t)page-1),delta=off-file_page;
+    if(delta+8>page || file_page>text_bound || page>text_bound-file_page){
+        PF("ALIAS_SKIP code not contained in one file-backed text page");
+        close(fd);dlclose(h);return;
+    }
+    void *reservation=mmap(NULL,len,PROT_NONE,MAP_PRIVATE|MAP_ANON,-1,0);
+    if(reservation==MAP_FAILED){PF("ALIAS_RESERVE_FAIL errno=%d %s",errno,strerror(errno));close(fd);dlclose(h);return;}
+    uintptr_t base=(uintptr_t)reservation;
+    uintptr_t aligned=(base+page+GIB4-1)&~(GIB4-1);
+    // MAP_FIXED is restricted to this process's own newly reserved range.
+    if(aligned<base+page || aligned+GIB4+page>base+len){
+        PF("ALIAS_SKIP no aligned window");munmap(reservation,len);close(fd);dlclose(h);return;
+    }
+    void *alias=mmap((void *)(aligned+page),page,PROT_READ|PROT_EXEC,
+                     MAP_PRIVATE|MAP_FIXED,fd,(off_t)file_page);
+    close(fd);
+    if(alias==MAP_FAILED)PF("ALIAS_MMAP_FAIL errno=%d %s",errno,strerror(errno));
+    else {
+        PF("ALIAS_RX_OK base=0x%" PRIxPTR " code=0x%" PRIxPTR " fileoff=0x%" PRIx64,
+           aligned,(uintptr_t)alias+delta,file_page);
+        protection(out,"alias text",(uintptr_t)alias);
+        protection(out,"lower guard",aligned-page);
+        protection(out,"upper guard",aligned+GIB4);
+        PF("ALIAS_ABOUT_TO_EXECUTE (a termination here is a distinct result)");
+        int (*call)(void)=(int(*)(void))((uintptr_t)alias+delta);
+        PF("ALIAS_EXEC_RETURN %d (expected 42)",call());
+    }
+    munmap(reservation,len);
+    dlclose(h);
+#else
+    (void)dir;
+    PF("ALIAS_SKIP fixture requires non-arm64e AArch64");
+#endif
+    PF("END signed Mach-O RX alias");
 }
