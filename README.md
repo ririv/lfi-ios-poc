@@ -19,7 +19,7 @@ Apple documents mandatory code signing for executable code and support for embed
 1. Clone this repo and open `LFIProbe.xcodeproj` in Xcode. Select the **LFIProbe** scheme and an actual iPhone/iPad.
 2. Under Signing & Capabilities select your development team, and if needed change the app's bundle identifier to a unique identifier. This project has no special entitlements.
 3. Build and install from Xcode. Stop the debugger and **launch the app again from the Home Screen**, without an attached debugger. Debugging may change code-signing behavior. Record OS, device model, signing configuration, debugger detached (yes/no), and commit SHA; no device UDID or account identifiers are needed.
-4. Run buttons 1–7 individually, then 8–9 only if you wish to test execution. Those last two attempts may terminate the **test app**, which is an experimental result; relaunch and inspect the saved log. Do not retry repeatedly. No guard is deliberately dereferenced.
+4. Run buttons 1–9 individually, then 10–11 only if you wish to test execution. Those last two attempts may terminate the **test app**, which is an experimental result; relaunch and inspect the saved log. Do not retry repeatedly. No guard is deliberately dereferenced.
 5. Use **Share persistent log** and **Share fixture build report**. The report includes linker diagnostics and `otool -l` output. Share those logs, redacting any local identifiers/paths if desired.
 
 | Probe | Meaning | Evidence |
@@ -29,11 +29,13 @@ Apple documents mandatory code signing for executable code and support for embed
 | Small layout | Control for custom Mach-O segments with guard protections | build log, dlopen, actual sizes/protections |
 | 4 GiB layout + guards | Does assembler/linker/signing/loader accept multi-GiB zerofill and no-access segment requests? | build/sign/dlopen diagnostics, segment VM sizes/file sizes, mapped protections and alignment |
 | 4 GiB plain | Distinguishes large layout failures from guard protection flags | same data; not a guard or isolation result |
+| 4 × 1 GiB chunks | Tests whether a large aggregate layout survives when each section is below the 32-bit size edge | segment sizes and runtime mappings |
+| Almost 4 GiB | Distinguishes the exact 2^32 boundary from general large-segment limits | segment sizes and runtime mappings |
 | ELF file-backed RX | Can a PT_LOAD page of a tiny bundled unsigned ELF resource be mapped executable? | raw mmap result/errno; actual VM protections |
 | ELF anonymous RW → RX | Does the copy + mprotect approach work? | raw mmap/mprotect result/errno |
 | ELF execution, explicit | Does a mapping that appeared executable actually run? | function returns 42 or app termination, with flushed marker |
 
-Frameworks are deliberately built separately: baseline is required, while an optional variant failing to link or sign is recorded and skipped. The Mach-O candidates use three custom zerofill segments; the linker is free to reorder them. The probe prints the actual segments, ASLR addresses, modulo 4 GiB, and first/last-page VM permissions. No physical 4 GiB allocation is attempted. A success with an ordinary guard-sized page does not prove that the guard size required by LFI is sufficient.
+Frameworks are deliberately built separately: baseline is required, while an optional variant failing to link or sign is recorded and skipped. The Mach-O candidates use custom zerofill segments; the linker is free to reorder them. The probe prints the actual segments, ASLR addresses, modulo 4 GiB, and first/last-page VM permissions. No physical 4 GiB allocation is attempted. For the dedicated single-page guard segments only, the runtime also records whether mprotect(PROT_NONE) can establish a guard after loading, then restores the previous permission. The initial mapping is always logged before any change. A success with an ordinary guard-sized page does not prove that the guard size required by LFI is sufficient.
 
 The ELF fixture is generated deterministically by Python, contains one 16 KiB-aligned executable PT_LOAD with a two-instruction function returning 42, and has no libc, relocations, or syscalls. This is a minimal positive/negative policy test, not the current LFI ELF loader. It distinguishes a mapping success from actual execution; a code-signing fault may happen only on execution. The app persists a marker before calling the function.
 
@@ -46,7 +48,7 @@ mkdir -p output/mac/Frameworks output/mac/Resources
 bash tools/build-fixtures.sh macosx "$PWD/output/mac/Frameworks" "$PWD/output/mac/Resources" "$(uname -m)" "-"
 xcrun --sdk macosx clang -O2 Sources/cli.c Sources/probe.c -o output/mac/cli
 codesign --force --sign - output/mac/cli
-for test in baseline vm small 4g plain file copy; do
+for test in baseline vm small 4g plain chunks almost file copy; do
   output/mac/cli "$PWD/output/mac/Frameworks" "$PWD/output/mac/Resources/return42.elf" "$test"
 done
 ```

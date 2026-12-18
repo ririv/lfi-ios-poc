@@ -40,7 +40,7 @@
     ]];
     UILabel *title=[UILabel new];title.text=@"LFI iOS — independent probes";title.font=[UIFont preferredFontForTextStyle:UIFontTextStyleTitle2];title.numberOfLines=0;[stack addArrangedSubview:title];
     UILabel *note=[UILabel new];note.text=@"Run mapping tests first. The last two tests may terminate the app; relaunch to recover the persistent log. On device, launch from Home Screen with Xcode debugger detached.";note.numberOfLines=0;note.font=[UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];[stack addArrangedSubview:note];
-    NSArray<NSString *> *labels=@[@"1. Signed framework (baseline)",@"2. VM reservation / alignment",@"3. Small Mach-O layout",@"4. 4 GiB Mach-O + guards",@"5. 4 GiB Mach-O (plain)",@"6. ELF file-backed RX (map only)",@"7. ELF anonymous RW → RX (map only)",@"8. ELF file-backed RX (execute)",@"9. ELF anonymous RX (execute)",@"Share persistent log",@"Share fixture build report"];
+    NSArray<NSString *> *labels=@[@"1. Signed framework (baseline)",@"2. VM reservation / alignment",@"3. Small Mach-O layout",@"4. 4 GiB Mach-O + guards",@"5. 4 GiB Mach-O (plain)",@"6. 4 × 1 GiB Mach-O chunks",@"7. Almost 4 GiB single segment",@"8. ELF file-backed RX (map only)",@"9. ELF anonymous RW → RX (map only)",@"10. ELF file-backed RX (execute)",@"11. ELF anonymous RX (execute)",@"Share persistent log",@"Share fixture build report"];
     [labels enumerateObjectsUsingBlock:^(NSString *label,NSUInteger idx,BOOL *stop){
         UIButton *b=[UIButton buttonWithType:UIButtonTypeSystem];[b setTitle:label forState:UIControlStateNormal];b.tag=idx;
         b.contentHorizontalAlignment=UIControlContentHorizontalAlignmentLeading; b.titleLabel.numberOfLines=0;
@@ -58,9 +58,9 @@
     [self presentViewController:vc animated:YES completion:nil];
 }
 - (void)button:(UIButton *)b {
-    if(b.tag==9){[self share:[NSURL fileURLWithPath:self.logPath] source:b];return;}
-    if(b.tag==10){[self share:[NSBundle.mainBundle URLForResource:@"fixture-build" withExtension:@"log"] source:b];return;}
-    if(b.tag>=7){
+    if(b.tag==11){[self share:[NSURL fileURLWithPath:self.logPath] source:b];return;}
+    if(b.tag==12){[self share:[NSBundle.mainBundle URLForResource:@"fixture-build" withExtension:@"log"] source:b];return;}
+    if(b.tag==9 || b.tag==10){
         UIAlertController *a=[UIAlertController alertControllerWithTitle:@"Run execution probe?" message:@"This may terminate the test app. The log is saved first; relaunch to inspect it." preferredStyle:UIAlertControllerStyleAlert];
         [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
         [a addAction:[UIAlertAction actionWithTitle:@"Run" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){[self run:b.tag];}]];
@@ -79,8 +79,10 @@
         case 2:probe_framework(out,fw,"LayoutSmall");break;
         case 3:probe_framework(out,fw,"Layout4G");break;
         case 4:probe_framework(out,fw,"Layout4GPlain");break;
-        case 5:case 6:case 7:case 8:
-            if(elf)probe_elf(out,elf.fileSystemRepresentation,tag==6||tag==8,tag>=7);
+        case 5:probe_framework(out,fw,"LayoutChunks");break;
+        case 6:probe_framework(out,fw,"LayoutAlmost4G");break;
+        case 7:case 8:case 9:case 10:
+            if(elf)probe_elf(out,elf.fileSystemRepresentation,tag==8||tag==10,tag>=9);
             else fprintf(out,"ELF resource missing\n");break;
     }
     fclose(out);[self refresh];

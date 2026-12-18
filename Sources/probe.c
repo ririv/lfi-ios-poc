@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <mach/mach.h>
+#include <libkern/OSCacheControl.h>
 #include <mach-o/loader.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -17,7 +18,7 @@
 #define GIB4 (UINT64_C(1) << 32)
 #define PF(...) do { fprintf(out, __VA_ARGS__); fputc('\n', out); fflush(out); fsync(fileno(out)); } while (0)
 
-static void protection(FILE *out, const char *label, uintptr_t p) {
+static int protection(FILE *out, const char *label, uintptr_t p) {
     vm_address_t addr = (vm_address_t)p;
     vm_size_t size = 0;
     vm_region_basic_info_data_64_t info = {0};
@@ -28,13 +29,14 @@ static void protection(FILE *out, const char *label, uintptr_t p) {
     if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
     if (kr != KERN_SUCCESS || p < addr || p - addr >= size) {
         PF("  %s addr=0x%" PRIxPTR " unmapped/error=%d", label, p, kr);
-        return;
+        return -1;
     }
     PF("  %s addr=0x%" PRIxPTR " region=0x%" PRIx64 "+0x%" PRIx64
        " prot=%c%c%c max=%c%c%c", label, p, (uint64_t)addr, (uint64_t)size,
        info.protection & VM_PROT_READ ? 'r':'-', info.protection & VM_PROT_WRITE ? 'w':'-',
        info.protection & VM_PROT_EXECUTE ? 'x':'-', info.max_protection & VM_PROT_READ ? 'r':'-',
        info.max_protection & VM_PROT_WRITE ? 'w':'-', info.max_protection & VM_PROT_EXECUTE ? 'x':'-');
+    return info.protection;
 }
 
 void probe_framework(FILE *out, const char *dir, const char *name) {
@@ -66,7 +68,7 @@ void probe_framework(FILE *out, const char *dir, const char *name) {
         }
         p+=lc->cmdsize;
     }
-    uint64_t low=UINT64_MAX, high=0;
+    uint64_t low=UINT64_MAX, high=0, arena_total=0;
     p=first;
     for (uint32_t i=0; i<mh->ncmds && (size_t)(end-p)>=sizeof(struct load_command); ++i) {
         const struct load_command *lc = (const struct load_command *)p;
@@ -77,15 +79,31 @@ void probe_framework(FILE *out, const char *dir, const char *name) {
             PF("SEG %.16s vmaddr=0x%" PRIx64 " size=0x%" PRIx64 " file=0x%" PRIx64
                " actual=0x%" PRIxPTR " mod4GiB=0x%" PRIxPTR " init=%d max=%d",
                s->segname,(uint64_t)s->vmaddr,(uint64_t)s->vmsize,(uint64_t)s->filesize,a,(uintptr_t)(a&(GIB4-1)),s->initprot,s->maxprot);
+            if(!strncmp(s->segname,"__LFI_VM",8)) arena_total+=s->vmsize;
             if(s->vmsize && strncmp(s->segname,"__PAGEZERO",16)) {
                 if(a<low)low=a;
                 if(a+s->vmsize>high)high=a+s->vmsize;
-                protection(out,"first",a);
+                int previous=protection(out,"first",a);
                 protection(out,"last",a+s->vmsize-1);
+                // Only change our dedicated, single-page guarded fixture segment,
+                // and restore it before unloading. Never change executable pages.
+                if ((!strncmp(s->segname,"__LFI_LOW",16) || !strncmp(s->segname,"__LFI_HIGH",16)) &&
+                     s->filesize==0 && s->vmsize==(uint64_t)getpagesize() &&
+                     !(a%getpagesize()) && previous>=0 && !(previous&VM_PROT_EXECUTE)) {
+                    if(mprotect((void *)a,(size_t)s->vmsize,PROT_NONE))
+                        PF("  GUARD_MPROTECT_FAIL errno=%d %s",errno,strerror(errno));
+                    else {
+                        PF("  GUARD_MPROTECT_OK");
+                        protection(out,"after mprotect",a);
+                        if(mprotect((void *)a,(size_t)s->vmsize,previous))
+                            PF("  GUARD_RESTORE_FAIL errno=%d %s",errno,strerror(errno));
+                    }
+                }
             }
         }
         p+=lc->cmdsize;
     }
+    PF("arena_total=0x%" PRIx64 " >=4GiB=%s",arena_total,arena_total>=GIB4?"yes":"no");
     PF("image span=0x%" PRIx64 " base_4GiB_aligned=%s",high>low?high-low:0,
        low!=UINT64_MAX && !(low&(GIB4-1))?"yes":"no");
     dlclose(h);
@@ -146,7 +164,7 @@ void probe_elf(FILE *out,const char *path,int copy,int execute) {
         p=mmap(NULL,page,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
         if(p==MAP_FAILED){PF("MMAP_RW_FAIL errno=%d %s",errno,strerror(errno));close(fd);return;}
         memcpy(p,code,8);
-        __builtin___clear_cache(p,(char *)p+8);
+        sys_icache_invalidate(p,8);
         if(mprotect(p,page,PROT_READ|PROT_EXEC)){
             PF("MPROTECT_RX_FAIL errno=%d %s",errno,strerror(errno));munmap(p,page);close(fd);return;
         }

@@ -23,7 +23,7 @@ jobs:
           bash tools/build-fixtures.sh macosx "$PWD/output/mac/Frameworks" "$PWD/output/mac/Resources" "$(uname -m)" "-"
           xcrun --sdk macosx clang -O2 -Wall -Wextra Sources/cli.c Sources/probe.c -o output/mac/cli
           codesign --force --sign - output/mac/cli
-          for mode in baseline vm small 4g plain file copy; do
+          for mode in baseline vm small 4g plain chunks almost file copy file-exec copy-exec; do
             echo "=== $mode ==="
             # One subprocess per mode, so a failed load cannot hide other observations.
             output/mac/cli "$PWD/output/mac/Frameworks" "$PWD/output/mac/Resources/return42.elf" "$mode" 2>&1 | tee "output/mac/$mode.log" || echo "Probe exited nonzero: $mode"

@@ -25,11 +25,17 @@ build() {
   rm -rf "$f"; mkdir -p "$f"
   local -a args=("$root/Sources/fixture.c")
   if [[ "$size" != 0 ]]; then
-    cat > "$tmp/layout.s" <<ASM
-.zerofill __LFI_LOW,__guard,_probe_guard_low,0x4000,14
-.zerofill __LFI_VM,__arena,_probe_arena,$size,14
-.zerofill __LFI_HIGH,__guard,_probe_guard_high,0x4000,14
-ASM
+    echo '.zerofill __LFI_LOW,__guard,_probe_guard_low,0x4000,14' > "$tmp/layout.s"
+    if [[ "$size" == chunks ]]; then
+      # Four distinct <=1 GiB segments, so no individual section-size field
+      # needs to represent 2^32. Whether dyld accepts the total is the test.
+      for n in 0 1 2 3; do
+        echo ".zerofill __LFI_VM$n,__arena,_probe_arena$n,0x40000000,14" >> "$tmp/layout.s"
+      done
+    else
+      echo ".zerofill __LFI_VM,__arena,_probe_arena,$size,14" >> "$tmp/layout.s"
+    fi
+    echo '.zerofill __LFI_HIGH,__guard,_probe_guard_high,0x4000,14' >> "$tmp/layout.s"
     args+=("$tmp/layout.s")
     if [[ "$guards" == yes ]]; then
       args+=("-Wl,-segprot,__LFI_LOW,---,---" "-Wl,-segprot,__LFI_HIGH,---,---")
@@ -69,3 +75,5 @@ build Baseline 0 no
 build LayoutSmall 0x4000000 yes || true
 build Layout4G 0x100000000 yes || true
 build Layout4GPlain 0x100000000 no || true
+build LayoutChunks chunks yes || true
+build LayoutAlmost4G 0xffffc000 yes || true
