@@ -23,7 +23,7 @@ build() {
   local name="$1" size="$2" guards="$3" f="$frameworks/$1.framework"
   # This is our own generated destination only.
   rm -rf "$f"; mkdir -p "$f"
-  local -a args=()
+  local -a args=("$root/Sources/fixture.c")
   if [[ "$size" != 0 ]]; then
     cat > "$tmp/layout.s" <<ASM
 .zerofill __LFI_LOW,__guard,_probe_guard_low,0x4000,14
@@ -38,8 +38,8 @@ ASM
   echo "BEGIN $name size=$size guards=$guards" | tee -a "$report"
   if ! xcrun --sdk "$platform" clang -target "$triple" -isysroot "$sdk" -dynamiclib \
       -O2 -Wl,-install_name,"@rpath/$name.framework/$name" \
-      "$root/Sources/fixture.c" "${args[@]}" -o "$f/$name" >>"$report" 2>&1; then
-    echo "BUILD_FAIL $name" | tee -a "$report"; rm -rf "$f"; return 1
+      "${args[@]}" -o "$f/$name" >>"$report" 2>&1; then
+    echo "BUILD_FAIL $name" | tee -a "$report"; tail -n 15 "$report" >&2; rm -rf "$f"; return 1
   fi
   cat > "$f/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -58,7 +58,7 @@ PLIST
   if [[ -n "$identity" ]]; then
     if ! codesign --force --sign "$identity" --timestamp=none "$f" >>"$report" 2>&1 ||
        ! codesign --verify --strict "$f" >>"$report" 2>&1; then
-      echo "SIGN_FAIL $name" | tee -a "$report"; rm -rf "$f"; return 1
+      echo "SIGN_FAIL $name" | tee -a "$report"; tail -n 15 "$report" >&2; rm -rf "$f"; return 1
     fi
   fi
   echo "BUILD_OK $name file_bytes=$(stat -f %z "$f/$name")" | tee -a "$report"

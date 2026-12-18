@@ -30,6 +30,7 @@ jobs:
           done
           grep -q 'DLOPEN_OK signed image result=42' output/mac/baseline.log
       - name: iOS Simulator compile and unsigned device compile
+        if: always()
         shell: bash
         run: |
           set -euo pipefail

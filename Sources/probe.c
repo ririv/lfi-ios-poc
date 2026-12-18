@@ -39,7 +39,7 @@ static void protection(FILE *out, const char *label, uintptr_t p) {
 
 void probe_framework(FILE *out, const char *dir, const char *name) {
     char path[4096];
-    if (snprintf(path, sizeof(path), "%s/%s.framework/%s", dir,name,name) >= sizeof(path)) {
+    if (snprintf(path, sizeof(path), "%s/%s.framework/%s", dir,name,name) >= (int)sizeof(path)) {
         PF("framework path too long"); return;
     }
     PF("BEGIN framework=%s", name);
@@ -76,7 +76,7 @@ void probe_framework(FILE *out, const char *dir, const char *name) {
             uintptr_t a=(uintptr_t)s->vmaddr+slide;
             PF("SEG %.16s vmaddr=0x%" PRIx64 " size=0x%" PRIx64 " file=0x%" PRIx64
                " actual=0x%" PRIxPTR " mod4GiB=0x%" PRIxPTR " init=%d max=%d",
-               s->segname,s->vmaddr,s->vmsize,s->filesize,a,a&(GIB4-1),s->initprot,s->maxprot);
+               s->segname,(uint64_t)s->vmaddr,(uint64_t)s->vmsize,(uint64_t)s->filesize,a,(uintptr_t)(a&(GIB4-1)),s->initprot,s->maxprot);
             if(s->vmsize && strncmp(s->segname,"__PAGEZERO",16)) {
                 if(a<low)low=a;
                 if(a+s->vmsize>high)high=a+s->vmsize;
