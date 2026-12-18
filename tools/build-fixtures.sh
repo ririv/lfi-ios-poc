@@ -1,0 +1,71 @@
+#!/bin/bash
+# Called by Xcode build phase or the CLI. All modifications occur before signing.
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+platform="$1"; frameworks="$2"; resources="$3"; arch="$4"
+identity="${5:-}"
+case "$platform" in
+ iphoneos) triple="$arch-apple-ios15.0"; supported=iPhoneOS ;;
+ iphonesimulator) triple="$arch-apple-ios15.0-simulator"; supported=iPhoneSimulator ;;
+ macosx) triple="$arch-apple-macos12.0"; supported=MacOSX ;;
+ *) echo "Unsupported platform: $platform" >&2; exit 1 ;;
+esac
+mkdir -p "$frameworks" "$resources"
+report="$resources/fixture-build.log"
+: > "$report"
+echo "platform=$platform target=$triple" | tee -a "$report"
+sdk="$(xcrun --sdk "$platform" --show-sdk-path)"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+python3 "$root/tools/make_elf.py" "$resources/return42.elf"
+
+build() {
+  local name="$1" size="$2" guards="$3" f="$frameworks/$1.framework"
+  # This is our own generated destination only.
+  rm -rf "$f"; mkdir -p "$f"
+  local -a args=()
+  if [[ "$size" != 0 ]]; then
+    cat > "$tmp/layout.s" <<ASM
+.zerofill __LFI_LOW,__guard,_probe_guard_low,0x4000,14
+.zerofill __LFI_VM,__arena,_probe_arena,$size,14
+.zerofill __LFI_HIGH,__guard,_probe_guard_high,0x4000,14
+ASM
+    args+=("$tmp/layout.s")
+    if [[ "$guards" == yes ]]; then
+      args+=("-Wl,-segprot,__LFI_LOW,---,---" "-Wl,-segprot,__LFI_HIGH,---,---")
+    fi
+  fi
+  echo "BEGIN $name size=$size guards=$guards" | tee -a "$report"
+  if ! xcrun --sdk "$platform" clang -target "$triple" -isysroot "$sdk" -dynamiclib \
+      -O2 -Wl,-install_name,"@rpath/$name.framework/$name" \
+      "$root/Sources/fixture.c" "${args[@]}" -o "$f/$name" >>"$report" 2>&1; then
+    echo "BUILD_FAIL $name" | tee -a "$report"; rm -rf "$f"; return 1
+  fi
+  cat > "$f/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>$name</string>
+<key>CFBundleIdentifier</key><string>org.lfipoc.probe.$name</string>
+<key>CFBundleName</key><string>$name</string>
+<key>CFBundlePackageType</key><string>FMWK</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>1.0</string>
+<key>CFBundleSupportedPlatforms</key><array><string>$supported</string></array>
+</dict></plist>
+PLIST
+  xcrun otool -l "$f/$name" >>"$report"
+  if [[ -n "$identity" ]]; then
+    if ! codesign --force --sign "$identity" --timestamp=none "$f" >>"$report" 2>&1 ||
+       ! codesign --verify --strict "$f" >>"$report" 2>&1; then
+      echo "SIGN_FAIL $name" | tee -a "$report"; rm -rf "$f"; return 1
+    fi
+  fi
+  echo "BUILD_OK $name file_bytes=$(stat -f %z "$f/$name")" | tee -a "$report"
+}
+
+# Failure of a large fixture is a valid observation, never hides the baseline.
+build Baseline 0 no
+build LayoutSmall 0x4000000 yes || true
+build Layout4G 0x100000000 yes || true
+build Layout4GPlain 0x100000000 no || true

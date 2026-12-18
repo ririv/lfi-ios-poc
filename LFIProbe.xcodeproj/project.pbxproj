@@ -1,0 +1,70 @@
+// !$*UTF8*$!
+{
+ archiveVersion = 1;
+ classes = {};
+ objectVersion = 56;
+ objects = {
+  A00000000000000000000001 = {isa = PBXBuildFile; fileRef = A00000000000000000000011; };
+  A00000000000000000000002 = {isa = PBXBuildFile; fileRef = A00000000000000000000012; };
+  A00000000000000000000011 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = main.m; sourceTree = "<group>"; };
+  A00000000000000000000012 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = probe.c; sourceTree = "<group>"; };
+  A00000000000000000000013 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = probe.h; sourceTree = "<group>"; };
+  A00000000000000000000014 = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = LFIProbe.app; sourceTree = BUILT_PRODUCTS_DIR; };
+  A00000000000000000000015 = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+  A00000000000000000000016 = {isa = PBXFileReference; lastKnownFileType = text.script.sh; path = "build-fixtures.sh"; sourceTree = "<group>"; };
+  A00000000000000000000017 = {isa = PBXFileReference; lastKnownFileType = text.script.python; path = "make_elf.py"; sourceTree = "<group>"; };
+  A00000000000000000000020 = {isa = PBXGroup; children = (A00000000000000000000021,A00000000000000000000022,A00000000000000000000015,A00000000000000000000023,); sourceTree = "<group>"; };
+  A00000000000000000000021 = {isa = PBXGroup; children = (A00000000000000000000011,A00000000000000000000012,A00000000000000000000013,); path = Sources; sourceTree = "<group>"; };
+  A00000000000000000000022 = {isa = PBXGroup; children = (A00000000000000000000016,A00000000000000000000017,); path = tools; sourceTree = "<group>"; };
+  A00000000000000000000023 = {isa = PBXGroup; children = (A00000000000000000000014,); name = Products; sourceTree = "<group>"; };
+  A00000000000000000000030 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000001,A00000000000000000000002,); runOnlyForDeploymentPostprocessing = 0; };
+  A00000000000000000000031 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+  A00000000000000000000032 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+  A00000000000000000000033 = {
+   isa = PBXShellScriptBuildPhase;
+   alwaysOutOfDate = 1;
+   buildActionMask = 2147483647;
+   files = ();
+   inputPaths = ();
+   name = "Build and sign independent fixtures";
+   outputPaths = ();
+   runOnlyForDeploymentPostprocessing = 0;
+   shellPath = /bin/bash;
+   shellScript = "set -euo pipefail\narch=\"${ARCHS%% *}\"\nif [[ \"$ARCHS\" == *' '* ]]; then echo 'Select a single architecture (arm64 device or native simulator).'; exit 1; fi\nidentity=\"${EXPANDED_CODE_SIGN_IDENTITY:-}\"\nif [[ \"${CODE_SIGNING_ALLOWED:-YES}\" == NO ]]; then identity=''; elif [[ -z \"$identity\" ]]; then if [[ \"$PLATFORM_NAME\" == iphonesimulator ]]; then identity='-'; else echo 'Choose a development team for device signing'; exit 1; fi; fi\n/bin/bash \"$SRCROOT/tools/build-fixtures.sh\" \"$PLATFORM_NAME\" \"$TARGET_BUILD_DIR/$FRAMEWORKS_FOLDER_PATH\" \"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH\" \"$arch\" \"$identity\"\n";
+  };
+  A00000000000000000000040 = {
+   isa = PBXNativeTarget; buildConfigurationList = A00000000000000000000051;
+   buildPhases = (A00000000000000000000030,A00000000000000000000031,A00000000000000000000032,A00000000000000000000033,);
+   buildRules = (); dependencies = (); name = LFIProbe; productName = LFIProbe;
+   productReference = A00000000000000000000014; productType = "com.apple.product-type.application";
+  };
+  A00000000000000000000050 = {isa = XCConfigurationList; buildConfigurations = (A00000000000000000000060,A00000000000000000000061,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
+  A00000000000000000000051 = {isa = XCConfigurationList; buildConfigurations = (A00000000000000000000062,A00000000000000000000063,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
+  A00000000000000000000060 = {isa = XCBuildConfiguration; name = Debug; buildSettings = {CLANG_ENABLE_MODULES = YES; GCC_C_LANGUAGE_STANDARD = gnu17; IPHONEOS_DEPLOYMENT_TARGET = 15.0; SDKROOT = iphoneos; ONLY_ACTIVE_ARCH = YES; }; };
+  A00000000000000000000061 = {isa = XCBuildConfiguration; name = Release; buildSettings = {CLANG_ENABLE_MODULES = YES; GCC_C_LANGUAGE_STANDARD = gnu17; IPHONEOS_DEPLOYMENT_TARGET = 15.0; SDKROOT = iphoneos; ONLY_ACTIVE_ARCH = YES; }; };
+  A00000000000000000000062 = {isa = XCBuildConfiguration; name = Debug; buildSettings = {
+   CLANG_ENABLE_OBJC_ARC = YES; CODE_SIGN_STYLE = Automatic; DEVELOPMENT_TEAM = "";
+   ENABLE_USER_SCRIPT_SANDBOXING = NO; INFOPLIST_FILE = Info.plist; GENERATE_INFOPLIST_FILE = NO;
+   IPHONEOS_DEPLOYMENT_TARGET = 15.0; LD_RUNPATH_SEARCH_PATHS = ("$(inherited)","@executable_path/Frameworks");
+   OTHER_LDFLAGS = ("$(inherited)","-framework","UIKit","-framework","Foundation");
+   PRODUCT_BUNDLE_IDENTIFIER = org.lfipoc.probe; PRODUCT_NAME = "$(TARGET_NAME)";
+   SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; TARGETED_DEVICE_FAMILY = "1,2";
+  }; };
+  A00000000000000000000063 = {isa = XCBuildConfiguration; name = Release; buildSettings = {
+   CLANG_ENABLE_OBJC_ARC = YES; CODE_SIGN_STYLE = Automatic; DEVELOPMENT_TEAM = "";
+   ENABLE_USER_SCRIPT_SANDBOXING = NO; INFOPLIST_FILE = Info.plist; GENERATE_INFOPLIST_FILE = NO;
+   IPHONEOS_DEPLOYMENT_TARGET = 15.0; LD_RUNPATH_SEARCH_PATHS = ("$(inherited)","@executable_path/Frameworks");
+   OTHER_LDFLAGS = ("$(inherited)","-framework","UIKit","-framework","Foundation");
+   PRODUCT_BUNDLE_IDENTIFIER = org.lfipoc.probe; PRODUCT_NAME = "$(TARGET_NAME)";
+   SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; TARGETED_DEVICE_FAMILY = "1,2";
+  }; };
+  A00000000000000000000070 = {
+   isa = PBXProject; attributes = {LastUpgradeCheck = 1600; TargetAttributes = {A00000000000000000000040 = {CreatedOnToolsVersion = 16.0; ProvisioningStyle = Automatic; };};};
+   buildConfigurationList = A00000000000000000000050; compatibilityVersion = "Xcode 14.0";
+   developmentRegion = en; hasScannedForEncodings = 0; knownRegions = (en,Base,);
+   mainGroup = A00000000000000000000020; productRefGroup = A00000000000000000000023;
+   projectDirPath = ""; projectRoot = ""; targets = (A00000000000000000000040,);
+  };
+ };
+ rootObject = A00000000000000000000070;
+}

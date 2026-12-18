@@ -1,0 +1,6 @@
+.DS_Store
+output/
+DerivedData/
+*.xcuserstate
+xcuserdata/
+__pycache__/

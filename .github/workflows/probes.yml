@@ -1,0 +1,47 @@
+name: Apple platform probes
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  macos-and-ios-build:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          uname -a
+          xcodebuild -version
+          xcodebuild -showsdks
+      - name: Independent macOS fixture and runtime probes
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p output/mac/Frameworks output/mac/Resources
+          bash tools/build-fixtures.sh macosx "$PWD/output/mac/Frameworks" "$PWD/output/mac/Resources" "$(uname -m)" "-"
+          xcrun --sdk macosx clang -O2 -Wall -Wextra Sources/cli.c Sources/probe.c -o output/mac/cli
+          codesign --force --sign - output/mac/cli
+          for mode in baseline vm small 4g plain file copy; do
+            echo "=== $mode ==="
+            # One subprocess per mode, so a failed load cannot hide other observations.
+            output/mac/cli "$PWD/output/mac/Frameworks" "$PWD/output/mac/Resources/return42.elf" "$mode" 2>&1 | tee "output/mac/$mode.log" || echo "Probe exited nonzero: $mode"
+          done
+          grep -q 'DLOPEN_OK signed image result=42' output/mac/baseline.log
+      - name: iOS Simulator compile and unsigned device compile
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -project LFIProbe.xcodeproj -scheme LFIProbe -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath output/simulator ARCHS="$(uname -m)" CODE_SIGNING_ALLOWED=NO build | tee output/simulator-build.log
+          xcodebuild -project LFIProbe.xcodeproj -scheme LFIProbe -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath output/device ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build | tee output/device-build.log
+          cp output/simulator/Build/Products/Debug-iphonesimulator/LFIProbe.app/fixture-build.log output/ios-simulator-fixtures.log
+          cp output/device/Build/Products/Debug-iphoneos/LFIProbe.app/fixture-build.log output/ios-device-fixtures.log
+      - name: Collect logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-logs
+          path: |
+            output/**/*.log
+          if-no-files-found: warn
