@@ -1,12 +1,14 @@
 #import <UIKit/UIKit.h>
 #import <TargetConditionals.h>
 #import "probe.h"
+#include <sys/sysctl.h>
 #include <sys/utsname.h>
 #include <unistd.h>
 
 @interface ProbeController : UIViewController
 @property(nonatomic,strong) UITextView *logView;
 @property(nonatomic,strong) NSString *logPath;
+@property(nonatomic,copy) NSString *pendingProbe;
 @end
 
 @implementation ProbeController
@@ -39,8 +41,14 @@
         [stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-24]
     ]];
     UILabel *title=[UILabel new];title.text=@"LFI iOS — independent probes";title.font=[UIFont preferredFontForTextStyle:UIFontTextStyleTitle2];title.numberOfLines=0;[stack addArrangedSubview:title];
-    UILabel *note=[UILabel new];note.text=@"Run mapping tests first. The last three tests may terminate the app; relaunch to recover the persistent log. On device, launch from Home Screen with Xcode debugger detached.";note.numberOfLines=0;note.font=[UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];[stack addArrangedSubview:note];
-    NSArray<NSString *> *labels=@[@"1. Signed framework (baseline)",@"2. VM reservation / alignment",@"3. Small Mach-O layout",@"4. 4 GiB Mach-O + guards",@"5. 4 GiB Mach-O (plain)",@"6. 4 × 1 GiB Mach-O chunks",@"7. Almost 4 GiB single segment",@"8. Mach-O layout just below 4 GiB",@"9. ELF file-backed RX (map only)",@"10. ELF anonymous RW → RX (map only)",@"11. ELF file-backed RX (execute)",@"12. ELF anonymous RX (execute)",@"13. Signed Mach-O page alias (execute)",@"Share persistent log",@"Share fixture build report"];
+    NSArray<NSString *> *labels = @[
+        @"Signed framework (baseline)", @"VM reservation / alignment",
+        @"Small Mach-O layout", @"4 GiB Mach-O + guards",
+        @"4 GiB Mach-O (plain)", @"4 × 1 GiB Mach-O chunks",
+        @"Almost 4 GiB single segment", @"Mach-O layout just below 4 GiB",
+        @"Signed Mach-O page alias (execute)", @"Share persistent log",
+        @"Share fixture build report"
+    ];
     [labels enumerateObjectsUsingBlock:^(NSString *label,NSUInteger idx,BOOL *stop){
         UIButton *b=[UIButton buttonWithType:UIButtonTypeSystem];[b setTitle:label forState:UIControlStateNormal];b.tag=idx;
         b.contentHorizontalAlignment=UIControlContentHorizontalAlignmentLeading; b.titleLabel.numberOfLines=0;
@@ -48,8 +56,51 @@
     }];
     self.logView=[UITextView new];self.logView.editable=NO;self.logView.font=[UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
     [self.logView.heightAnchor constraintEqualToConstant:380].active=YES;[stack addArrangedSubview:self.logView];
+    NSDictionary<NSString *, NSString *> *environment = NSProcessInfo.processInfo.environment;
+    self.pendingProbe = environment[@"LFI_DEVICE_PROBE"];
     struct utsname u; uname(&u);
     [self append:[NSString stringWithFormat:@"\nSESSION %@ OS=%@ machine=%s simulator=%d page=%d",NSDate.date,UIDevice.currentDevice.systemVersion,u.machine,TARGET_OS_SIMULATOR,getpagesize()]];
+}
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+
+    NSString *probe = self.pendingProbe;
+    self.pendingProbe = nil;
+    if (probe == nil) return;
+
+    struct kinfo_proc process = {0};
+    int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()};
+    size_t size = sizeof(process);
+    if (sysctl(mib, 4, &process, &size, NULL, 0) != 0 || size != sizeof(process)) {
+        [self append:@"DEVICE_PROBE_ABORT debugger state unavailable"];
+        return;
+    }
+    BOOL traced = (process.kp_proc.p_flag & P_TRACED) != 0;
+    [self append:[NSString stringWithFormat:@"DEVICE_PROBE %@ traced=%@",
+                  probe, traced ? @"yes" : @"no"]];
+    if (traced) return;
+
+    if ([probe isEqualToString:@"layout"]) {
+        for (NSInteger tag = 0; tag < 8; tag++) [self run:tag];
+    } else if ([probe isEqualToString:@"alias"]) {
+        [self run:8];
+    } else if ([probe isEqualToString:@"alias-compact"] ||
+               [probe isEqualToString:@"alias-aligned"]) {
+        FILE *out = fopen(self.logPath.fileSystemRepresentation, "a");
+        if (!out) return;
+        const char *frameworks = NSBundle.mainBundle.privateFrameworksPath.fileSystemRepresentation;
+        if ([probe isEqualToString:@"alias-compact"]) {
+            probe_signed_alias_compact(out, frameworks);
+        } else {
+            probe_signed_alias_aligned(out, frameworks);
+        }
+        fclose(out);
+        [self refresh];
+    } else {
+        [self append:@"DEVICE_PROBE_ABORT unrecognized probe"];
+        return;
+    }
+    [self append:[NSString stringWithFormat:@"DEVICE_PROBE_DONE %@", probe]];
 }
 - (void)share:(NSURL *)url source:(UIButton *)b {
     if(!url || ![[NSFileManager defaultManager] fileExistsAtPath:url.path])return;
@@ -58,9 +109,9 @@
     [self presentViewController:vc animated:YES completion:nil];
 }
 - (void)button:(UIButton *)b {
-    if(b.tag==13){[self share:[NSURL fileURLWithPath:self.logPath] source:b];return;}
-    if(b.tag==14){[self share:[NSBundle.mainBundle URLForResource:@"fixture-build" withExtension:@"log"] source:b];return;}
-    if(b.tag==10 || b.tag==11 || b.tag==12){
+    if(b.tag==9){[self share:[NSURL fileURLWithPath:self.logPath] source:b];return;}
+    if(b.tag==10){[self share:[NSBundle.mainBundle URLForResource:@"fixture-build" withExtension:@"log"] source:b];return;}
+    if(b.tag==8){
         UIAlertController *a=[UIAlertController alertControllerWithTitle:@"Run execution probe?" message:@"This may terminate the test app. The log is saved first; relaunch to inspect it." preferredStyle:UIAlertControllerStyleAlert];
         [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
         [a addAction:[UIAlertAction actionWithTitle:@"Run" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){[self run:b.tag];}]];
@@ -72,7 +123,6 @@
     FILE *out=fopen(self.logPath.fileSystemRepresentation,"a");
     if(!out)return;
     const char *fw=NSBundle.mainBundle.privateFrameworksPath.fileSystemRepresentation;
-    NSString *elf=[NSBundle.mainBundle pathForResource:@"return42" ofType:@"elf"];
     switch(tag){
         case 0:probe_framework(out,fw,"Baseline");break;
         case 1:probe_vm(out);break;
@@ -82,10 +132,7 @@
         case 5:probe_framework(out,fw,"LayoutChunks");break;
         case 6:probe_framework(out,fw,"LayoutAlmost4G");break;
         case 7:probe_framework(out,fw,"LayoutFit4G");break;
-        case 12:probe_signed_alias(out,fw);break;
-        case 8:case 9:case 10:case 11:
-            if(elf)probe_elf(out,elf.fileSystemRepresentation,tag==9||tag==11,tag>=10);
-            else fprintf(out,"ELF resource missing\n");break;
+        case 8:probe_signed_alias(out,fw);break;
     }
     fclose(out);[self refresh];
 }

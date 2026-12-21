@@ -1,11 +1,14 @@
 #define _DARWIN_C_SOURCE 1
 #include "probe.h"
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
+#include <libkern/OSCacheControl.h>
+#endif
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <mach/mach.h>
-#include <libkern/OSCacheControl.h>
 #include <mach-o/loader.h>
 #include <mach-o/dyld.h>
 #include <stdbool.h>
@@ -158,12 +161,14 @@ void probe_vm(FILE *out) {
     reserve_window(out,1);
 }
 
+static uint32_t u32le(const unsigned char *p) {
+    return (uint32_t)p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;
+}
+
+#if TARGET_OS_OSX
 /* Only the generated 64-bit little-endian ELF fixture is accepted. */
 static uint64_t u64le(const unsigned char *p) {
     uint64_t v=0; for(int i=7;i>=0;--i)v=(v<<8)|p[i]; return v;
-}
-static uint32_t u32le(const unsigned char *p) {
-    return (uint32_t)p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;
 }
 void probe_elf(FILE *out,const char *path,int copy,int execute) {
     PF("BEGIN ELF mode=%s execute=%s",copy?"anonymous RW then RX":"file-backed RX",execute?"yes":"no");
@@ -212,11 +217,55 @@ void probe_elf(FILE *out,const char *path,int copy,int execute) {
     PF("END ELF");
 }
 
+#endif
+
+enum alias_layout {
+    ALIAS_OVERRESERVED,
+    ALIAS_COMPACT,
+    ALIAS_ALIGNED,
+};
+
+struct alias_window {
+    uintptr_t reservation;
+    uintptr_t base;
+    size_t size;
+};
+
+/** Reserve the selected layout without replacing any existing mappings. */
+static bool reserve_alias_window(FILE *out, enum alias_layout layout, size_t page,
+                                 struct alias_window *window) {
+    if (layout == ALIAS_ALIGNED) {
+        vm_address_t address = 0;
+        kern_return_t result = vm_map(mach_task_self(), &address, (vm_size_t)GIB4,
+                                      (vm_address_t)(GIB4 - 1), VM_FLAGS_ANYWHERE,
+                                      MEMORY_OBJECT_NULL, 0, FALSE, VM_PROT_NONE,
+                                      VM_PROT_DEFAULT, VM_INHERIT_NONE);
+        if (result != KERN_SUCCESS) {
+            PF("ALIAS_DIRECT_ALIGNED_RESERVE_FAIL kr=%d %s", result, mach_error_string(result));
+            return false;
+        }
+        *window = (struct alias_window){address, address, (size_t)GIB4};
+        return true;
+    }
+
+    size_t length = layout == ALIAS_COMPACT ? 4 * page : (size_t)(2 * GIB4 + 2 * page);
+    void *start = mmap(NULL, length, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (start == MAP_FAILED) {
+        PF("ALIAS_RESERVE_FAIL errno=%d %s", errno, strerror(errno));
+        return false;
+    }
+    uintptr_t address = (uintptr_t)start;
+    uintptr_t base = layout == ALIAS_COMPACT ? address :
+                     (address + page + GIB4 - 1) & ~(GIB4 - 1);
+    *window = (struct alias_window){address, base, length};
+    return true;
+}
+
 /* Alternative to relying on dyld's random image base: can a page of our
  * already signed, dyld-loaded Mach-O be mapped RX at an aligned location?
  * No signature registration tricks, writable executable mappings, or patches.
  * The only executed function is the same known two-instruction control. */
-void probe_signed_alias(FILE *out,const char *dir) {
+static void probe_signed_alias_layout(FILE *out, const char *dir, enum alias_layout layout) {
     PF("BEGIN signed Mach-O RX alias");
 #if defined(__aarch64__) && !defined(__arm64e__)
     char path[4096];
@@ -249,39 +298,68 @@ void probe_signed_alias(FILE *out,const char *dir) {
         PF("ALIAS_SKIP unexpected control function bytes or offset");
         close(fd);dlclose(h);return;
     }
-    size_t page=(size_t)getpagesize(),len=(size_t)(2*GIB4+2*page);
+    size_t page=(size_t)getpagesize();
     uint64_t file_page=off&~((uint64_t)page-1),delta=off-file_page;
     if(delta+8>page || file_page>text_bound || page>text_bound-file_page){
         PF("ALIAS_SKIP code not contained in one file-backed text page");
         close(fd);dlclose(h);return;
     }
-    void *reservation=mmap(NULL,len,PROT_NONE,MAP_PRIVATE|MAP_ANON,-1,0);
-    if(reservation==MAP_FAILED){PF("ALIAS_RESERVE_FAIL errno=%d %s",errno,strerror(errno));close(fd);dlclose(h);return;}
-    uintptr_t base=(uintptr_t)reservation;
-    uintptr_t aligned=(base+page+GIB4-1)&~(GIB4-1);
-    // MAP_FIXED is restricted to this process's own newly reserved range.
-    if(aligned<base+page || aligned+GIB4+page>base+len){
-        PF("ALIAS_SKIP no aligned window");munmap(reservation,len);close(fd);dlclose(h);return;
+    struct alias_window window;
+    if (!reserve_alias_window(out, layout, page, &window)) {
+        close(fd);
+        dlclose(h);
+        return;
     }
-    void *alias=mmap((void *)(aligned+page),page,PROT_READ|PROT_EXEC,
+    uintptr_t base = window.base;
+    uintptr_t lower = base;
+    uintptr_t upper = base + window.size - page;
+    if (layout == ALIAS_OVERRESERVED) {
+        lower = base - page;
+        upper = base + GIB4;
+    }
+    if (lower < window.reservation || upper - window.reservation > window.size - page ||
+        (layout != ALIAS_COMPACT && (base & (GIB4 - 1)))) {
+        PF("ALIAS_SKIP requested window unavailable");
+        munmap((void *)window.reservation, window.size);
+        close(fd);
+        dlclose(h);
+        return;
+    }
+    PF("ALIAS_WINDOW_OK base=0x%" PRIxPTR " size=0x%zx aligned_4GiB=%s",
+       base, window.size, (base & (GIB4 - 1)) ? "no" : "yes");
+    // MAP_FIXED 只替换本次预留范围中的一个页面。
+    void *alias=mmap((void *)(base+page),page,PROT_READ|PROT_EXEC,
                      MAP_PRIVATE|MAP_FIXED,fd,(off_t)file_page);
     close(fd);
     if(alias==MAP_FAILED)PF("ALIAS_MMAP_FAIL errno=%d %s",errno,strerror(errno));
     else {
         PF("ALIAS_RX_OK base=0x%" PRIxPTR " code=0x%" PRIxPTR " fileoff=0x%" PRIx64,
-           aligned,(uintptr_t)alias+delta,file_page);
+           base,(uintptr_t)alias+(uintptr_t)delta,file_page);
         protection(out,"alias text",(uintptr_t)alias);
-        protection(out,"lower guard",aligned-page);
-        protection(out,"upper guard",aligned+GIB4);
+        protection(out,"lower guard",lower);
+        protection(out,"upper guard",upper);
         PF("ALIAS_ABOUT_TO_EXECUTE (a termination here is a distinct result)");
         int (*call)(void)=(int(*)(void))((uintptr_t)alias+delta);
         PF("ALIAS_EXEC_RETURN %d (expected 42)",call());
     }
-    munmap(reservation,len);
+    munmap((void *)window.reservation,window.size);
     dlclose(h);
 #else
     (void)dir;
+    (void)layout;
     PF("ALIAS_SKIP fixture requires non-arm64e AArch64");
 #endif
     PF("END signed Mach-O RX alias");
+}
+
+void probe_signed_alias(FILE *out, const char *dir) {
+    probe_signed_alias_layout(out, dir, ALIAS_OVERRESERVED);
+}
+
+void probe_signed_alias_compact(FILE *out, const char *dir) {
+    probe_signed_alias_layout(out, dir, ALIAS_COMPACT);
+}
+
+void probe_signed_alias_aligned(FILE *out, const char *dir) {
+    probe_signed_alias_layout(out, dir, ALIAS_ALIGNED);
 }
