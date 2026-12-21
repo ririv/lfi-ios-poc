@@ -22,10 +22,10 @@ if [[ "$platform" == macosx ]]; then
 fi
 
 build() {
-  local name="$1" size="$2" guards="$3" f="$frameworks/$1.framework"
+  local name="$1" size="$2" guards="$3" source="${4:-$root/Sources/fixture.c}" f="$frameworks/$1.framework"
   # This is our own generated destination only.
   rm -rf "$f"; mkdir -p "$f"
-  local -a args=("$root/Sources/fixture.c")
+  local -a args=("$source")
   if [[ "$size" != 0 ]]; then
     echo '.zerofill __LFI_LOW,__guard,_probe_guard_low,0x4000,14' > "$tmp/layout.s"
     if [[ "$size" == chunks ]]; then
@@ -83,6 +83,7 @@ PLIST
 
 # Failure of a large fixture is a valid observation, never hides the baseline.
 build Baseline 0 no
+build InstanceState 0 no "$root/Sources/instance.c"
 build LayoutSmall 0x4000000 yes || true
 build Layout4G 0x100000000 yes || true
 build Layout4GPlain 0x100000000 no || true

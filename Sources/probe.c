@@ -20,6 +20,15 @@
 #include <unistd.h>
 
 #define GIB4 (UINT64_C(1) << 32)
+#ifndef VM_FLAGS_FIXED
+#define VM_FLAGS_FIXED 0x00000000
+#endif
+#ifndef VM_FLAGS_4GB_CHUNK
+#define VM_FLAGS_4GB_CHUNK 0x00000004
+#endif
+#ifndef VM_FLAGS_GUARD_OBJECT_OPTOUT
+#define VM_FLAGS_GUARD_OBJECT_OPTOUT 0x00400000
+#endif
 #define PF(...) do { fprintf(out, __VA_ARGS__); fputc('\n', out); fflush(out); fsync(fileno(out)); } while (0)
 
 static int protection(FILE *out, const char *label, uintptr_t p) {
@@ -231,21 +240,105 @@ struct alias_window {
     size_t size;
 };
 
+/** Reserve one empty aligned window with optional vm_map flags. */
+static bool reserve_aligned_anywhere_sized(FILE *out, const char *tag, uint64_t size,
+                                           uint64_t alignment, int flags,
+                                           struct alias_window *window) {
+    vm_address_t address = 0;
+    kern_return_t result = vm_map(mach_task_self(), &address, (vm_size_t)size,
+                                  (vm_address_t)(alignment - 1), VM_FLAGS_ANYWHERE | flags,
+                                  MEMORY_OBJECT_NULL, 0, FALSE, VM_PROT_NONE,
+                                  VM_PROT_DEFAULT, VM_INHERIT_NONE);
+    if (result != KERN_SUCCESS) {
+        PF("%s_RESERVE_FAIL size=0x%" PRIx64 " kr=%d %s", tag, size, result,
+           mach_error_string(result));
+        return false;
+    }
+    *window = (struct alias_window){address, address, (size_t)size};
+    return true;
+}
+
+/** Reserve one empty 4 GiB window whose base is 4 GiB aligned. */
+static bool reserve_aligned_anywhere(FILE *out, const char *tag, int flags,
+                                     struct alias_window *window) {
+    return reserve_aligned_anywhere_sized(out, tag, GIB4, GIB4, flags, window);
+}
+
+/** Reserve one empty 4 GiB window whose base is also 4 GiB aligned. */
+static bool reserve_direct_aligned_window(FILE *out, struct alias_window *window) {
+    return reserve_aligned_anywhere(out, "ALIAS_DIRECT_ALIGNED", 0, window);
+}
+
+/** Reserve a larger 4 GiB-aligned span; used to carve two 4 GiB windows. */
+static bool reserve_span_anywhere(FILE *out, uint64_t size, int flags, uintptr_t *base) {
+    vm_address_t address = 0;
+    kern_return_t result = vm_map(mach_task_self(), &address, (vm_size_t)size,
+                                  (vm_address_t)(GIB4 - 1), VM_FLAGS_ANYWHERE | flags,
+                                  MEMORY_OBJECT_NULL, 0, FALSE, VM_PROT_NONE,
+                                  VM_PROT_DEFAULT, VM_INHERIT_NONE);
+    if (result != KERN_SUCCESS) {
+        PF("DUAL_SPAN_RESERVE_FAIL size=0x%" PRIx64 " flags=0x%x kr=%d %s",
+           size, flags, result, mach_error_string(result));
+        return false;
+    }
+    *base = (uintptr_t)address;
+    return true;
+}
+
+/** Collect 4 GiB-aligned gaps that fit one window; first 4 GiB is skipped. */
+static int find_aligned_gaps(FILE *out, uintptr_t *bases, int max_bases, int *total) {
+    int found = 0;
+    *total = 0;
+    const uintptr_t limit = (uintptr_t)1 << 40;
+    uintptr_t cursor = (uintptr_t)GIB4;
+    while (cursor < limit) {
+        vm_address_t addr = (vm_address_t)cursor;
+        vm_size_t size = 0;
+        vm_region_basic_info_data_64_t info = {0};
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object = MACH_PORT_NULL;
+        kern_return_t kr = vm_region_64(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
+                                       (vm_region_info_t)&info, &count, &object);
+        if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+        uintptr_t next = limit;
+        if (kr == KERN_SUCCESS) {
+            next = (uintptr_t)addr + (uintptr_t)size;
+        } else if (kr != KERN_INVALID_ADDRESS) {
+            PF("HOLES_REGION_ERR kr=%d cursor=0x%" PRIxPTR, kr, cursor);
+            break;
+        }
+        if (next > cursor) {
+            uintptr_t aligned = (cursor + GIB4 - 1) & ~((uintptr_t)GIB4 - 1);
+            if (aligned + GIB4 <= next) {
+                (*total)++;
+                if (found < max_bases) bases[found++] = aligned;
+            }
+        }
+        if (kr != KERN_SUCCESS || next <= cursor || next >= limit) break;
+        cursor = next;
+    }
+    return found;
+}
+
+static bool reserve_fixed_window(uintptr_t base, int flags, struct alias_window *window) {
+    vm_address_t address = (vm_address_t)base;
+    kern_return_t result = vm_map(mach_task_self(), &address, (vm_size_t)GIB4, 0,
+                                  VM_FLAGS_FIXED | flags, MEMORY_OBJECT_NULL, 0, FALSE,
+                                  VM_PROT_NONE, VM_PROT_DEFAULT, VM_INHERIT_NONE);
+    if (result != KERN_SUCCESS) return false;
+    if ((uintptr_t)address != base) {
+        munmap((void *)address, (size_t)GIB4);
+        return false;
+    }
+    *window = (struct alias_window){address, address, (size_t)GIB4};
+    return true;
+}
+
 /** Reserve the selected layout without replacing any existing mappings. */
 static bool reserve_alias_window(FILE *out, enum alias_layout layout, size_t page,
                                  struct alias_window *window) {
     if (layout == ALIAS_ALIGNED) {
-        vm_address_t address = 0;
-        kern_return_t result = vm_map(mach_task_self(), &address, (vm_size_t)GIB4,
-                                      (vm_address_t)(GIB4 - 1), VM_FLAGS_ANYWHERE,
-                                      MEMORY_OBJECT_NULL, 0, FALSE, VM_PROT_NONE,
-                                      VM_PROT_DEFAULT, VM_INHERIT_NONE);
-        if (result != KERN_SUCCESS) {
-            PF("ALIAS_DIRECT_ALIGNED_RESERVE_FAIL kr=%d %s", result, mach_error_string(result));
-            return false;
-        }
-        *window = (struct alias_window){address, address, (size_t)GIB4};
-        return true;
+        return reserve_direct_aligned_window(out, window);
     }
 
     size_t length = layout == ALIAS_COMPACT ? 4 * page : (size_t)(2 * GIB4 + 2 * page);
@@ -362,4 +455,362 @@ void probe_signed_alias_compact(FILE *out, const char *dir) {
 
 void probe_signed_alias_aligned(FILE *out, const char *dir) {
     probe_signed_alias_layout(out, dir, ALIAS_ALIGNED);
+}
+
+/* True when the instruction is an ADRP whose 4 KiB-page target is target_page. */
+static bool adrp_targets(uint32_t instruction, uint64_t pc_page, uint64_t target_page) {
+    if ((instruction & 0x9f000000u) != 0x90000000u) return false;
+    int64_t immediate = (int64_t)(((instruction >> 5) & 0x7ffffu) << 2 | ((instruction >> 29) & 3u));
+    if (immediate & (1LL << 20)) immediate -= (1LL << 21);
+    int64_t target = (int64_t)pc_page + immediate * 4096;
+    return target >= 0 && (uint64_t)target == target_page;
+}
+
+/* Two instances of the same already signed code page, in two separate
+ * 4 GiB-aligned windows, each with its own anonymous RW state page.  The
+ * signed function's first ADRP must target that state page; both instances
+ * start from zero and keep independent values. */
+void probe_signed_alias_dual(FILE *out, const char *dir) {
+    PF("BEGIN signed Mach-O RX alias dual instance");
+#if defined(__aarch64__) && !defined(__arm64e__)
+    char path[4096];
+    if (snprintf(path, sizeof(path), "%s/InstanceState.framework/InstanceState", dir) >= (int)sizeof(path)) {
+        PF("DUAL_SKIP framework path too long");
+        goto end;
+    }
+    void *h = dlopen(path, RTLD_LOCAL | RTLD_NOW);
+    if (!h) { PF("DUAL_DLOPEN_FAIL %s", dlerror()); goto end; }
+    int (*add)(int) = (int (*)(int))dlsym(h, "lfi_instance_add");
+    unsigned long (*state_address)(void) = (unsigned long (*)(void))dlsym(h, "lfi_instance_state_address");
+    Dl_info di;
+    int fd = -1;
+    struct alias_window windows[2] = {{0}};
+    int reserved = 0;
+    if (!add || !state_address || !dladdr((void *)add, &di) || !di.dli_fbase) {
+        PF("DUAL_DLSYM_FAIL missing fixture symbols");
+        goto cleanup;
+    }
+    const struct mach_header_64 *mh = di.dli_fbase;
+    uint64_t fn_offset = (uintptr_t)add - (uintptr_t)mh;
+    uint64_t state_offset = (uint64_t)state_address() - (uintptr_t)mh;
+    uint64_t text_bound = 0;
+    if (mh->magic == MH_MAGIC_64) {
+        const unsigned char *p = (const unsigned char *)(mh + 1);
+        const unsigned char *end = p + mh->sizeofcmds;
+        for (uint32_t i = 0; i < mh->ncmds && (size_t)(end - p) >= sizeof(struct load_command); i++) {
+            const struct load_command *lc = (const struct load_command *)p;
+            if (lc->cmdsize < sizeof(*lc) || lc->cmdsize > (size_t)(end - p)) break;
+            if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
+                const struct segment_command_64 *s = (const struct segment_command_64 *)p;
+                if (!strncmp(s->segname, "__TEXT", 16) && !s->fileoff) text_bound = s->filesize;
+            }
+            p += lc->cmdsize;
+        }
+    }
+    size_t page = (size_t)getpagesize();
+    uint64_t fn_page = fn_offset & ~((uint64_t)page - 1);
+    uint64_t fn_delta = fn_offset - fn_page;
+    uint64_t state_page = state_offset & ~((uint64_t)page - 1);
+    /* The linker may place code in the first page (macOS) or after the
+     * header page (iOS).  If the first page is used, shift the image by one
+     * page so the window's first page remains the guard. */
+    uint64_t image_shift = fn_page < page ? page : 0;
+    uint64_t image_end = image_shift + state_page + page;
+    if (!text_bound || (state_offset & ((uint64_t)page - 1)) ||
+        state_page == fn_page || fn_page >= text_bound || page > text_bound - fn_page ||
+        image_shift + fn_page < page) {
+        PF("DUAL_SKIP unexpected fixture layout fn_off=0x%" PRIx64 " state_off=0x%" PRIx64,
+           fn_offset, state_offset);
+        goto cleanup;
+    }
+    fd = open(path, O_RDONLY);
+    if (fd < 0) { PF("DUAL_OPEN_FAIL %s", strerror(errno)); goto cleanup; }
+    unsigned char bytes[4];
+    if (pread(fd, bytes, sizeof(bytes), (off_t)fn_offset) != sizeof(bytes) ||
+        !adrp_targets(u32le(bytes), fn_page, state_page)) {
+        PF("DUAL_SKIP function does not start with ADRP to its state page");
+        goto cleanup;
+    }
+    bool got_two = false;
+    uintptr_t span_base = 0;
+    bool has_span = false;
+    if (reserve_span_anywhere(out, 2 * GIB4, 0, &span_base)) has_span = true;
+    else if (reserve_span_anywhere(out, 2 * GIB4, VM_FLAGS_GUARD_OBJECT_OPTOUT, &span_base)) has_span = true;
+    else if (reserve_span_anywhere(out, 2 * GIB4, VM_FLAGS_4GB_CHUNK, &span_base)) has_span = true;
+    else if (reserve_span_anywhere(out, 2 * GIB4, VM_FLAGS_4GB_CHUNK | VM_FLAGS_GUARD_OBJECT_OPTOUT, &span_base)) has_span = true;
+    if (has_span) {
+        PF("DUAL_SPAN_OK base=0x%" PRIxPTR " size=0x%" PRIx64, span_base, (uint64_t)(2 * GIB4));
+        windows[0] = (struct alias_window){span_base, span_base, (size_t)GIB4};
+        windows[1] = (struct alias_window){span_base + GIB4, span_base + GIB4, (size_t)GIB4};
+        reserved = 2;
+        got_two = true;
+    }
+    uintptr_t gaps[8];
+    int gap_total = 0;
+    int gap_count = 0;
+    if (!got_two) {
+        gap_count = find_aligned_gaps(out, gaps, 8, &gap_total);
+        PF("DUAL_GAPS4G total=%d first=0x%" PRIxPTR, gap_total, gap_count ? gaps[0] : 0);
+    }
+    for (int g = 0; !got_two && g < gap_count && reserved < 2; g++) {
+        if (reserve_fixed_window(gaps[g], VM_FLAGS_GUARD_OBJECT_OPTOUT, &windows[reserved])) {
+            PF("DUAL_FIXED_OPTOUT index=%d base=0x%" PRIxPTR, reserved, windows[reserved].base);
+            reserved++;
+        } else if (reserve_fixed_window(gaps[g], 0, &windows[reserved])) {
+            PF("DUAL_FIXED_PLAIN index=%d base=0x%" PRIxPTR, reserved, windows[reserved].base);
+            reserved++;
+        } else {
+            PF("DUAL_FIXED_FAIL base=0x%" PRIxPTR, gaps[g]);
+        }
+    }
+    if (reserved == 2) got_two = true;
+    else {
+        for (int i = 0; i < reserved; i++) munmap((void *)windows[i].reservation, windows[i].size);
+        reserved = 0;
+    }
+    if (!got_two && reserve_aligned_anywhere(out, "DUAL_PLAIN", 0, &windows[0])) {
+        reserved = 1;
+        if (reserve_aligned_anywhere(out, "DUAL_PLAIN", 0, &windows[1])) got_two = true;
+        if (!got_two) { munmap((void *)windows[0].reservation, windows[0].size); reserved = 0; }
+    }
+    if (!got_two) {
+        /* The high VM zone on iOS 27.2 holds at most 6 GiB here, so two
+         * 4 GiB windows cannot coexist.  Two 2 GiB windows that are each
+         * still 4 GiB aligned do fit; use them as the fallback. */
+        if (reserve_aligned_anywhere_sized(out, "DUAL_2G", (uint64_t)2 << 30, GIB4, 0,
+                                          &windows[0])) {
+            reserved = 1;
+            if (reserve_aligned_anywhere_sized(out, "DUAL_2G", (uint64_t)2 << 30, GIB4, 0,
+                                               &windows[1])) {
+                reserved = 2;
+                got_two = true;
+                PF("DUAL_WINDOW_FALLBACK size=0x%" PRIx64 " alignment=0x%" PRIx64,
+                   (uint64_t)2 << 30, GIB4);
+            } else {
+                munmap((void *)windows[0].reservation, windows[0].size);
+                reserved = 0;
+            }
+        }
+    }
+    if (!got_two) { PF("DUAL_WINDOW_FAIL resolved=%d", reserved); goto cleanup; }
+    reserved = 2;
+    for (int i = 0; i < 2; i++) {
+        PF("DUAL_WINDOW_OK index=%d base=0x%" PRIxPTR " size=0x%zx aligned_4GiB=%s image_shift=0x%" PRIx64,
+           i, windows[i].base, windows[i].size,
+           (windows[i].base & (GIB4 - 1)) ? "no" : "yes", image_shift);
+    }
+    uintptr_t separation = windows[0].base > windows[1].base ?
+                           windows[0].base - windows[1].base : windows[1].base - windows[0].base;
+    bool overlap = windows[0].base < windows[1].base + windows[1].size &&
+                   windows[1].base < windows[0].base + windows[0].size;
+    PF("DUAL_SEPARATION=0x%" PRIxPTR " non_overlapping=%s", separation, overlap ? "no" : "yes");
+    if (overlap || (windows[0].base & (GIB4 - 1)) || (windows[1].base & (GIB4 - 1)) ||
+        image_end > windows[0].size - page || image_end > windows[1].size - page) {
+        PF("DUAL_WINDOW_INVALID");
+        goto cleanup;
+    }
+
+    uintptr_t text[2] = {0, 0}, data[2] = {0, 0};
+    bool mapped_ok = true;
+    for (int i = 0; i < 2; i++) {
+        void *alias = mmap((void *)(windows[i].base + image_shift + fn_page), page,
+                           PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd, (off_t)fn_page);
+        if (alias == MAP_FAILED) {
+            PF("DUAL_MMAP_TEXT_FAIL index=%d errno=%d %s", i, errno, strerror(errno));
+            mapped_ok = false; break;
+        }
+        void *data_page = mmap((void *)(windows[i].base + image_shift + state_page), page,
+                               PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+        if (data_page == MAP_FAILED) {
+            PF("DUAL_MMAP_DATA_FAIL index=%d errno=%d %s", i, errno, strerror(errno));
+            mapped_ok = false; break;
+        }
+        text[i] = (uintptr_t)alias;
+        data[i] = (uintptr_t)data_page;
+        PF("DUAL_MAP_OK index=%d base=0x%" PRIxPTR " text=0x%" PRIxPTR " data=0x%" PRIxPTR,
+           i, windows[i].base, text[i], data[i]);
+        int text_prot = protection(out, "text", text[i]);
+        int data_prot = protection(out, "data", data[i]);
+        int low_prot = protection(out, "lower guard", windows[i].base);
+        int high_prot = protection(out, "upper guard", windows[i].base + windows[i].size - page);
+        if (text_prot != (PROT_READ | PROT_EXEC) || data_prot != (PROT_READ | PROT_WRITE) ||
+            low_prot != PROT_NONE || high_prot != PROT_NONE || *(volatile int *)data[i] != 0) {
+            PF("DUAL_INITIAL_STATE_BAD index=%d", i);
+            mapped_ok = false; break;
+        }
+    }
+    if (!mapped_ok || !text[0] || !text[1] || data[0] == data[1]) {
+        PF("DUAL_MAPPING_FAILED");
+        goto cleanup;
+    }
+
+    int (*fn[2])(int) = {
+        (int (*)(int))(text[0] + (uintptr_t)fn_delta),
+        (int (*)(int))(text[1] + (uintptr_t)fn_delta),
+    };
+    PF("DUAL_ABOUT_TO_EXECUTE (a termination here is a distinct result)");
+    int first[2], second[2];
+    first[0] = fn[0](5);
+    PF("DUAL_EXEC index=0 add=5 return=%d (expected 5)", first[0]);
+    first[1] = fn[1](7);
+    PF("DUAL_EXEC index=1 add=7 return=%d (expected 7)", first[1]);
+    second[0] = fn[0](1);
+    PF("DUAL_EXEC index=0 add=1 return=%d (expected 6)", second[0]);
+    second[1] = fn[1](2);
+    PF("DUAL_EXEC index=1 add=2 return=%d (expected 9)", second[1]);
+    int host_state = *(volatile int *)state_address();
+    PF("DUAL_HOST_IMAGE_STATE value=%d (expected 0)", host_state);
+    PF("DUAL_STATE index=0 addr=0x%" PRIxPTR " value=%d (expected 6)",
+       data[0], *(volatile int *)data[0]);
+    PF("DUAL_STATE index=1 addr=0x%" PRIxPTR " value=%d (expected 9)",
+       data[1], *(volatile int *)data[1]);
+    bool independent = first[0] == 5 && first[1] == 7 && second[0] == 6 && second[1] == 9 &&
+                       host_state == 0 && *(volatile int *)data[0] == 6 &&
+                       *(volatile int *)data[1] == 9 && data[0] != data[1];
+    PF("DUAL_INDEPENDENT_STATE %s", independent ? "yes" : "no");
+
+cleanup:
+    for (int i = 0; i < reserved; i++) {
+        munmap((void *)windows[i].reservation, windows[i].size);
+    }
+    if (fd >= 0) close(fd);
+    dlclose(h);
+end:
+#else
+    (void)dir;
+    PF("DUAL_SKIP fixture requires non-arm64e AArch64");
+#endif
+    PF("END signed Mach-O RX alias dual instance");
+}
+
+
+struct diag_mapping {
+    uintptr_t base;
+    uint64_t size;
+};
+
+static bool diag_reserve(FILE *out, const char *label, uint64_t size,
+                         uint64_t alignment, int flags, bool fixed, uintptr_t requested,
+                         struct diag_mapping *mapping) {
+    vm_address_t address = (vm_address_t)requested;
+    int map_flags = (fixed ? 0 : VM_FLAGS_ANYWHERE) | flags;
+    kern_return_t result = vm_map(mach_task_self(), &address, (vm_size_t)size,
+                                  (vm_address_t)(alignment - 1), map_flags,
+                                  MEMORY_OBJECT_NULL, 0, FALSE, VM_PROT_NONE,
+                                  VM_PROT_DEFAULT, VM_INHERIT_NONE);
+    uintptr_t mapped = (uintptr_t)address;
+    if (result != KERN_SUCCESS) {
+        PF("DIAG_%s_FAIL kr=%d %s", label, result, mach_error_string(result));
+        return false;
+    }
+    PF("DIAG_%s_OK addr=0x%" PRIxPTR " size=0x%" PRIx64 " alignment_ok=%s",
+       label, mapped, size, (mapped & (alignment - 1)) ? "no" : "yes");
+    *mapping = (struct diag_mapping){mapped, size};
+    return true;
+}
+
+static void diag_free(struct diag_mapping *mapping) {
+    if (mapping->base) munmap((void *)mapping->base, mapping->size);
+    *mapping = (struct diag_mapping){0, 0};
+}
+
+/* Diagnostic only: probe which simultaneous large reservations the OS permits. */
+void probe_vm_diag(FILE *out, const char *variant) {
+    PF("BEGIN VM diag variant=%s", variant);
+    struct diag_mapping first = {0}, second = {0};
+    const char *label = variant;
+    if (!strcmp(variant, "two-4g-align")) {
+        bool a = diag_reserve(out, "FIRST", GIB4, GIB4, 0, false, 0, &first);
+        bool b = a && diag_reserve(out, "SECOND", GIB4, GIB4, 0, false, 0, &second);
+        PF("DIAG_RESULT %s first=%d second=%d", label, a, b);
+    } else if (!strcmp(variant, "two-4g-noalign")) {
+        bool a = diag_reserve(out, "FIRST", GIB4, 1, 0, false, 0, &first);
+        bool b = a && diag_reserve(out, "SECOND", GIB4, 1, 0, false, 0, &second);
+        PF("DIAG_RESULT %s first=%d second=%d", label, a, b);
+    } else if (!strcmp(variant, "two-2g-align")) {
+        uint64_t two = (uint64_t)2 << 30;
+        bool a = diag_reserve(out, "FIRST", two, two, 0, false, 0, &first);
+        bool b = a && diag_reserve(out, "SECOND", two, two, 0, false, 0, &second);
+        PF("DIAG_RESULT %s first=%d second=%d", label, a, b);
+    } else if (!strcmp(variant, "two-1g-align")) {
+        uint64_t one = (uint64_t)1 << 30;
+        bool a = diag_reserve(out, "FIRST", one, one, 0, false, 0, &first);
+        bool b = a && diag_reserve(out, "SECOND", one, one, 0, false, 0, &second);
+        PF("DIAG_RESULT %s first=%d second=%d", label, a, b);
+    } else if (!strcmp(variant, "two-4g-mach")) {
+        bool a = diag_reserve(out, "FIRST", GIB4, GIB4, 0, false, 0, &first);
+        bool b = a && diag_reserve(out, "SECOND", GIB4, GIB4, 0, false, 0, &second);
+        PF("DIAG_RESULT %s first=%d second=%d", label, a, b);
+    } else if (!strcmp(variant, "one-8g") || !strcmp(variant, "one-8g-noalign") ||
+               !strcmp(variant, "one-6g")) {
+        uint64_t size = !strcmp(variant, "one-6g") ? (uint64_t)6 << 30 : (uint64_t)8 << 30;
+        uint64_t alignment = strcmp(variant, "one-8g-noalign") ? GIB4 : 1;
+        bool a = diag_reserve(out, "ONE", size, alignment, 0, false, 0, &first);
+        PF("DIAG_RESULT %s ok=%d", label, a);
+    } else if (!strcmp(variant, "fixed-710") || !strcmp(variant, "fixed-710-optout") ||
+               !strcmp(variant, "fixed-400") || !strcmp(variant, "fixed-100")) {
+        uintptr_t target = !strcmp(variant, "fixed-710") || !strcmp(variant, "fixed-710-optout")
+                               ? (uintptr_t)0x7100000000ULL
+                           : !strcmp(variant, "fixed-400") ? (uintptr_t)0x400000000ULL
+                                                           : (uintptr_t)0x1000000000ULL;
+        int flags = strstr(variant, "optout") ? VM_FLAGS_GUARD_OBJECT_OPTOUT : 0;
+        bool a = diag_reserve(out, "FIXED", GIB4, GIB4, flags, true, target, &first);
+        PF("DIAG_RESULT %s target=0x%" PRIxPTR " ok=%d", label, target, a);
+    } else if (!strcmp(variant, "first-then-710") || !strcmp(variant, "first-then-710-optout")) {
+        bool a = diag_reserve(out, "FIRST", GIB4, GIB4, 0, false, 0, &first);
+        int flags = strstr(variant, "optout") ? VM_FLAGS_GUARD_OBJECT_OPTOUT : 0;
+        bool b = a && diag_reserve(out, "SECOND_FIXED", GIB4, GIB4, flags, true,
+                                   0x7100000000ULL, &second);
+        PF("DIAG_RESULT %s first=%d second=%d", label, a, b);
+    } else if (!strcmp(variant, "first-offset-optout")) {
+        bool a = diag_reserve(out, "FIRST", GIB4, GIB4, 0, false, 0, &first);
+        bool b = a && diag_reserve(out, "SECOND_OFFSET", GIB4, GIB4,
+                                   VM_FLAGS_GUARD_OBJECT_OPTOUT, true,
+                                   first.base + GIB4, &second);
+        PF("DIAG_RESULT %s first=%d second=%d", label, a, b);
+    } else if (!strcmp(variant, "two-2g-align4g") || !strcmp(variant, "two-3g-align4g") ||
+               !strcmp(variant, "two-3g-align1g")) {
+        uint64_t size = strstr(variant, "2g-align4g") ? ((uint64_t)2 << 30) : ((uint64_t)3 << 30);
+        uint64_t alignment = strstr(variant, "align4g") ? GIB4 : ((uint64_t)1 << 30);
+        bool a = diag_reserve(out, "FIRST", size, alignment, 0, false, 0, &first);
+        bool b = a && diag_reserve(out, "SECOND", size, alignment, 0, false, 0, &second);
+        PF("DIAG_RESULT %s first=%d second=%d", label, a, b);
+    } else if (!strcmp(variant, "one-7g")) {
+        bool a = diag_reserve(out, "ONE", (uint64_t)7 << 30, GIB4, 0, false, 0, &first);
+        PF("DIAG_RESULT %s ok=%d", label, a);
+    } else if (!strcmp(variant, "six-plus-two")) {
+        bool a = diag_reserve(out, "SIX", (uint64_t)6 << 30, GIB4, 0, false, 0, &first);
+        bool b = a && diag_reserve(out, "TWO", (uint64_t)2 << 30, GIB4, 0, false, 0, &second);
+        PF("DIAG_RESULT %s first=%d second=%d", label, a, b);
+    } else if (!strcmp(variant, "regions-high")) {
+        uintptr_t cursor = (uintptr_t)0x7000000000ULL;
+        for (int i = 0; i < 12; i++) {
+            vm_address_t addr = (vm_address_t)cursor;
+            vm_size_t size = 0;
+            vm_region_basic_info_data_64_t info = {0};
+            mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+            mach_port_t object = MACH_PORT_NULL;
+            kern_return_t kr = vm_region_64(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
+                                           (vm_region_info_t)&info, &count, &object);
+            if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+            if (kr != KERN_SUCCESS) {
+                PF("DIAG_REGION i=%d cursor=0x%" PRIxPTR " kr=%d %s", i, cursor, kr,
+                   mach_error_string(kr));
+                break;
+            }
+            PF("DIAG_REGION i=%d addr=0x%" PRIx64 " size=0x%" PRIx64 " prot=%d max=%d",
+               i, (uint64_t)addr, (uint64_t)size, info.protection, info.max_protection);
+            cursor = (uintptr_t)(addr + size);
+        }
+        PF("DIAG_RESULT %s done", label);
+    } else if (!strcmp(variant, "two-4g-optout")) {
+        bool a = diag_reserve(out, "FIRST", GIB4, GIB4, VM_FLAGS_GUARD_OBJECT_OPTOUT, false, 0, &first);
+        bool b = a && diag_reserve(out, "SECOND", GIB4, GIB4, VM_FLAGS_GUARD_OBJECT_OPTOUT, false, 0, &second);
+        PF("DIAG_RESULT %s first=%d second=%d", label, a, b);
+    } else {
+        PF("DIAG_UNKNOWN_VARIANT %s", variant);
+    }
+    diag_free(&second);
+    diag_free(&first);
+    PF("END VM diag");
 }

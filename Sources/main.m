@@ -46,8 +46,9 @@
         @"Small Mach-O layout", @"4 GiB Mach-O + guards",
         @"4 GiB Mach-O (plain)", @"4 × 1 GiB Mach-O chunks",
         @"Almost 4 GiB single segment", @"Mach-O layout just below 4 GiB",
-        @"Signed Mach-O page alias (execute)", @"Share persistent log",
-        @"Share fixture build report"
+        @"Signed Mach-O page alias (execute)",
+        @"Dual-instance signed-page alias (execute)",
+        @"Share persistent log", @"Share fixture build report"
     ];
     [labels enumerateObjectsUsingBlock:^(NSString *label,NSUInteger idx,BOOL *stop){
         UIButton *b=[UIButton buttonWithType:UIButtonTypeSystem];[b setTitle:label forState:UIControlStateNormal];b.tag=idx;
@@ -84,6 +85,15 @@
         for (NSInteger tag = 0; tag < 8; tag++) [self run:tag];
     } else if ([probe isEqualToString:@"alias"]) {
         [self run:8];
+    } else if ([probe isEqualToString:@"dual"]) {
+        [self run:9];
+    } else if ([probe isEqualToString:@"diag"]) {
+        FILE *out = fopen(self.logPath.fileSystemRepresentation, "a");
+        if (!out) return;
+        NSString *variant = NSProcessInfo.processInfo.environment[@"LFI_DIAG"] ?: @"";
+        probe_vm_diag(out, variant.UTF8String);
+        fclose(out);
+        [self refresh];
     } else if ([probe isEqualToString:@"alias-compact"] ||
                [probe isEqualToString:@"alias-aligned"]) {
         FILE *out = fopen(self.logPath.fileSystemRepresentation, "a");
@@ -109,9 +119,9 @@
     [self presentViewController:vc animated:YES completion:nil];
 }
 - (void)button:(UIButton *)b {
-    if(b.tag==9){[self share:[NSURL fileURLWithPath:self.logPath] source:b];return;}
-    if(b.tag==10){[self share:[NSBundle.mainBundle URLForResource:@"fixture-build" withExtension:@"log"] source:b];return;}
-    if(b.tag==8){
+    if(b.tag==10){[self share:[NSURL fileURLWithPath:self.logPath] source:b];return;}
+    if(b.tag==11){[self share:[NSBundle.mainBundle URLForResource:@"fixture-build" withExtension:@"log"] source:b];return;}
+    if(b.tag==8 || b.tag==9){
         UIAlertController *a=[UIAlertController alertControllerWithTitle:@"Run execution probe?" message:@"This may terminate the test app. The log is saved first; relaunch to inspect it." preferredStyle:UIAlertControllerStyleAlert];
         [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
         [a addAction:[UIAlertAction actionWithTitle:@"Run" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){[self run:b.tag];}]];
@@ -133,6 +143,7 @@
         case 6:probe_framework(out,fw,"LayoutAlmost4G");break;
         case 7:probe_framework(out,fw,"LayoutFit4G");break;
         case 8:probe_signed_alias(out,fw);break;
+        case 9:probe_signed_alias_dual(out,fw);break;
     }
     fclose(out);[self refresh];
 }
