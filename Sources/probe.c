@@ -17,7 +17,20 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
+
+/* mach_vm_range_recipe_v1_t and mach_vm_range_create() are new in the 26 SDK.
+ * The function is resolved by dlsym so older OS versions can still launch. */
+#if defined(__IPHONE_26_0) || defined(__MAC_26_0) || defined(__TVOS_26_0) || \
+    defined(__WATCHOS_26_0) || defined(__VISIONOS_26_0)
+#define LFI_HAS_MACH_VM_RANGE 1
+#else
+#define LFI_HAS_MACH_VM_RANGE 0
+#endif
+
+static bool range_is_unmapped(uintptr_t address, uint64_t size);
+static kern_return_t create_fixed_user_range(uintptr_t base, uint64_t size);
 
 #define GIB4 (UINT64_C(1) << 32)
 #ifndef VM_FLAGS_FIXED
@@ -466,6 +479,31 @@ static bool adrp_targets(uint32_t instruction, uint64_t pc_page, uint64_t target
     return target >= 0 && (uint64_t)target == target_page;
 }
 
+/* Register a fixed-only VM range in a user-range void.  Requires a process
+ * with user ranges; returns KERN_NOT_SUPPORTED otherwise.  The symbol is
+ * looked up with dlsym so the app still runs on OS versions without it. */
+static kern_return_t create_fixed_user_range(uintptr_t base, uint64_t size) {
+#if LFI_HAS_MACH_VM_RANGE
+    typedef kern_return_t (*range_create_fn)(vm_map_t, mach_vm_range_flavor_t,
+                                             mach_vm_range_recipes_raw_t,
+                                             mach_msg_type_number_t);
+    range_create_fn create = (range_create_fn)dlsym(RTLD_DEFAULT, "mach_vm_range_create");
+    if (!create) return KERN_NOT_SUPPORTED;
+    mach_vm_range_recipe_v1_t recipe = {0};
+    recipe.range_tag = MACH_VM_RANGE_FIXED;
+    recipe.vm_tag = 0;
+    recipe.range.min_address = base;
+    recipe.range.max_address = base + size;
+    return create(mach_task_self(), MACH_VM_RANGE_FLAVOR_V1,
+                  (mach_vm_range_recipes_raw_t)&recipe,
+                  (mach_msg_type_number_t)sizeof(recipe));
+#else
+    (void)base;
+    (void)size;
+    return KERN_NOT_SUPPORTED;
+#endif
+}
+
 /* Two instances of the same already signed code page, in two separate
  * 4 GiB-aligned windows, each with its own anonymous RW state page.  The
  * signed function's first ADRP must target that state page; both instances
@@ -572,6 +610,39 @@ void probe_signed_alias_dual(FILE *out, const char *dir) {
         reserved = 1;
         if (reserve_aligned_anywhere(out, "DUAL_PLAIN", 0, &windows[1])) got_two = true;
         if (!got_two) { munmap((void *)windows[0].reservation, windows[0].size); reserved = 0; }
+    }
+    if (!got_two) {
+        /* If this process has user ranges, an exported VM call can register
+         * fixed-only ranges inside the otherwise unusable voids. */
+        int made = 0;
+        for (int g = 0; g < gap_count && made < 2; g++) {
+            uintptr_t base = gaps[g];
+            if (base & (GIB4 - 1)) continue;
+            if (!range_is_unmapped(base, GIB4)) {
+                PF("DUAL_RANGE_TARGET_BUSY base=0x%" PRIxPTR, base);
+                continue;
+            }
+            kern_return_t kr = create_fixed_user_range(base, GIB4);
+            PF("DUAL_RANGE_CREATE base=0x%" PRIxPTR " kr=%d %s",
+               base, kr, mach_error_string(kr));
+            if (kr == KERN_NOT_SUPPORTED) {
+                PF("DUAL_RANGE_CREATE_UNSUPPORTED");
+                break;
+            }
+            if (kr == KERN_SUCCESS) {
+                windows[made] = (struct alias_window){base, base, (size_t)GIB4};
+                made++;
+            }
+        }
+        if (made == 2) {
+            reserved = 2;
+            got_two = true;
+            PF("DUAL_WINDOW_RANGE_CREATE ok");
+        } else {
+            for (int i = 0; i < made; i++) {
+                munmap((void *)windows[i].reservation, windows[i].size);
+            }
+        }
     }
     if (!got_two) {
         /* The high VM zone on iOS 27.2 holds at most 6 GiB here, so two
@@ -714,9 +785,71 @@ static void diag_free(struct diag_mapping *mapping) {
     *mapping = (struct diag_mapping){0, 0};
 }
 
+/* Diagnostic only: true when no vm_region intersects the range. */
+static bool range_is_unmapped(uintptr_t address, uint64_t size) {
+    uintptr_t cursor = address;
+    uintptr_t end = address + size;
+    while (cursor < end) {
+        vm_address_t region = (vm_address_t)cursor;
+        vm_size_t region_size = 0;
+        vm_region_basic_info_data_64_t info = {0};
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object = MACH_PORT_NULL;
+        kern_return_t kr = vm_region_64(mach_task_self(), &region, &region_size,
+                                        VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info,
+                                        &count, &object);
+        if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+        if (kr == KERN_INVALID_ADDRESS) return true;
+        if (kr != KERN_SUCCESS) return false;
+        if ((uintptr_t)region >= end) return true;
+        return false;
+    }
+    return true;
+}
+
+/* Diagnostic only: probe which simultaneous large reservations the OS permits. */
+static void diag_map_info(FILE *out) {
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    kern_return_t kr = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count);
+    if (kr == KERN_SUCCESS) {
+        PF("DIAG_MAP virtual_size=0x%" PRIx64 " region_count=%d min=0x%" PRIx64
+           " max=0x%" PRIx64 " phys_footprint=0x%" PRIx64,
+           (uint64_t)info.virtual_size, info.region_count, (uint64_t)info.min_address,
+           (uint64_t)info.max_address, (uint64_t)info.phys_footprint);
+    } else {
+        PF("DIAG_MAP_FAIL kr=%d", kr);
+    }
+    typedef uint64_t (*security_config_fn)(void);
+    security_config_fn security_config = (security_config_fn)dlsym(RTLD_DEFAULT,
+                                                                  "os_security_config_get");
+    if (security_config) {
+        PF("DIAG_SECURITY_CONFIG value=0x%" PRIx64, (uint64_t)security_config());
+    } else {
+        PF("DIAG_SECURITY_CONFIG unavailable");
+    }
+    uint32_t guard_objects = 0;
+    size_t guard_objects_size = sizeof(guard_objects);
+    if (sysctlbyname("vm.guard_objects_enabled", &guard_objects, &guard_objects_size,
+                     NULL, 0) == 0) {
+        PF("DIAG_GUARD_OBJECTS enabled=%u", guard_objects);
+    } else {
+        PF("DIAG_GUARD_OBJECTS_ERR errno=%d %s", errno, strerror(errno));
+    }
+    char ranges[256];
+    size_t ranges_size = sizeof(ranges) - 1;
+    if (sysctlbyname("vm.malloc_ranges", ranges, &ranges_size, NULL, 0) == 0) {
+        ranges[ranges_size] = '\0';
+        PF("DIAG_MALLOC_RANGES %s", ranges);
+    } else {
+        PF("DIAG_MALLOC_RANGES_ERR errno=%d %s", errno, strerror(errno));
+    }
+}
+
 /* Diagnostic only: probe which simultaneous large reservations the OS permits. */
 void probe_vm_diag(FILE *out, const char *variant) {
     PF("BEGIN VM diag variant=%s", variant);
+    diag_map_info(out);
     struct diag_mapping first = {0}, second = {0};
     const char *label = variant;
     if (!strcmp(variant, "two-4g-align")) {
@@ -803,6 +936,59 @@ void probe_vm_diag(FILE *out, const char *variant) {
             cursor = (uintptr_t)(addr + size);
         }
         PF("DIAG_RESULT %s done", label);
+    } else if (!strcmp(variant, "regions") || !strcmp(variant, "regions-big")) {
+        uintptr_t cursor = 0;
+        uint64_t total = 0;
+        int regions = 0;
+        while (cursor < (uintptr_t)0x8000000000ULL) {
+            vm_address_t region = (vm_address_t)cursor;
+            vm_size_t region_size = 0;
+            vm_region_extended_info_data_t info;
+            mach_msg_type_number_t count = VM_REGION_EXTENDED_INFO_COUNT;
+            mach_port_t object = MACH_PORT_NULL;
+            kern_return_t kr = vm_region_64(mach_task_self(), &region, &region_size,
+                                            VM_REGION_EXTENDED_INFO,
+                                            (vm_region_info_t)&info, &count, &object);
+            if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+            if (kr == KERN_INVALID_ADDRESS) break;
+            if (kr != KERN_SUCCESS) {
+                PF("REGION_ERR cursor=0x%" PRIxPTR " kr=%d", cursor, kr);
+                break;
+            }
+            if ((uint64_t)region_size >= (1ULL << 30) || !strcmp(variant, "regions")) {
+                PF("REGION addr=0x%" PRIx64 " size=0x%" PRIx64 " prot=%d tag=%u",
+                   (uint64_t)region, (uint64_t)region_size, info.protection, info.user_tag);
+            }
+            regions++;
+            total += region_size;
+            cursor = (uintptr_t)(region + region_size);
+        }
+        PF("DIAG_RESULT %s regions=%d total=0x%" PRIx64, label, regions, total);
+    } else if (!strcmp(variant, "range-create")) {
+        const uintptr_t targets[] = {
+            (uintptr_t)0x400000000ULL, (uintptr_t)0x1000000000ULL,
+            (uintptr_t)0x2000000000ULL, (uintptr_t)0x3000000000ULL,
+        };
+        struct alias_window windows[2];
+        int made = 0;
+        for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]) && made < 2; i++) {
+            uintptr_t target = targets[i];
+            if (!range_is_unmapped(target, GIB4)) {
+                PF("RANGE_TARGET_BUSY base=0x%" PRIxPTR, target);
+                continue;
+            }
+            kern_return_t kr = create_fixed_user_range(target, GIB4);
+            PF("RANGE_CREATE base=0x%" PRIxPTR " kr=%d %s", target, kr, mach_error_string(kr));
+            if (kr != KERN_SUCCESS) continue;
+            windows[made] = (struct alias_window){target, target, (size_t)GIB4};
+            PF("RANGE_WINDOW_OK index=%d base=0x%" PRIxPTR " size=0x%" PRIx64,
+               made, windows[made].base, (uint64_t)GIB4);
+            made++;
+        }
+        for (int i = 0; i < made; i++) {
+            munmap((void *)windows[i].reservation, windows[i].size);
+        }
+        PF("DIAG_RESULT %s created=%d", label, made);
     } else if (!strcmp(variant, "two-4g-optout")) {
         bool a = diag_reserve(out, "FIRST", GIB4, GIB4, VM_FLAGS_GUARD_OBJECT_OPTOUT, false, 0, &first);
         bool b = a && diag_reserve(out, "SECOND", GIB4, GIB4, VM_FLAGS_GUARD_OBJECT_OPTOUT, false, 0, &second);
