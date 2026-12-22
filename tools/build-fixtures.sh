@@ -17,9 +17,7 @@ echo "platform=$platform target=$triple" | tee -a "$report"
 sdk="$(xcrun --sdk "$platform" --show-sdk-path)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
-if [[ "$platform" == macosx ]]; then
-  python3 "$root/tools/make_elf.py" "$resources/return42.elf"
-fi
+python3 "$root/tools/make_elf.py" "$resources/return42.elf"
 
 build() {
   local name="$1" size="$2" guards="$3" source="${4:-$root/Sources/fixture.c}" f="$frameworks/$1.framework"

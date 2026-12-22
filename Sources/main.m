@@ -94,6 +94,19 @@
         probe_vm_diag(out, variant.UTF8String);
         fclose(out);
         [self refresh];
+    } else if ([probe isEqualToString:@"file"] || [probe isEqualToString:@"copy"] ||
+               [probe isEqualToString:@"file-exec"] || [probe isEqualToString:@"copy-exec"]) {
+        FILE *out = fopen(self.logPath.fileSystemRepresentation, "a");
+        if (!out) return;
+        NSString *elf = [NSBundle.mainBundle pathForResource:@"return42" ofType:@"elf"];
+        if (!elf) {
+            fprintf(out, "ELF resource missing\n");
+        } else {
+            probe_elf(out, elf.fileSystemRepresentation,
+                      [probe hasPrefix:@"copy"], [probe hasSuffix:@"-exec"]);
+        }
+        fclose(out);
+        [self refresh];
     } else if ([probe isEqualToString:@"alias-compact"] ||
                [probe isEqualToString:@"alias-aligned"]) {
         FILE *out = fopen(self.logPath.fileSystemRepresentation, "a");

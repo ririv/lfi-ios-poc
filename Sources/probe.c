@@ -1,9 +1,7 @@
 #define _DARWIN_C_SOURCE 1
 #include "probe.h"
 #include <TargetConditionals.h>
-#if TARGET_OS_OSX
 #include <libkern/OSCacheControl.h>
-#endif
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -187,7 +185,6 @@ static uint32_t u32le(const unsigned char *p) {
     return (uint32_t)p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;
 }
 
-#if TARGET_OS_OSX
 /* Only the generated 64-bit little-endian ELF fixture is accepted. */
 static uint64_t u64le(const unsigned char *p) {
     uint64_t v=0; for(int i=7;i>=0;--i)v=(v<<8)|p[i]; return v;
@@ -238,8 +235,6 @@ void probe_elf(FILE *out,const char *path,int copy,int execute) {
     munmap(p,page);
     PF("END ELF");
 }
-
-#endif
 
 enum alias_layout {
     ALIAS_OVERRESERVED,
