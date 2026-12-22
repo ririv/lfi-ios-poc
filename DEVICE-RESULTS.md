@@ -114,12 +114,14 @@ TLS, host calls, or full LFI code.
 
 ## ELF on iOS
 
-The unsigned-ELF mapping/execution probes have **not** been run on this device in this
-round, so the question in
+The unsigned-ELF mapping/execution probes have **not** been run on this device yet, so
+the question in
 [lfi-project/lfi-runtime#31](https://github.com/lfi-project/lfi-runtime/issues/31)
-about keeping the ELF loader on iOS remains open. On macOS the same fixtures map and
-execute both via a file-backed `r-x` mapping and via anonymous RW → `mprotect` RX. That
-is a macOS control, not an iOS result.
+about keeping the ELF loader on iOS remains open. macOS controls: the 2026-12-18 CI run
+(macOS 15 / Xcode 16.4) recorded both a file-backed `r-x` mapping and an anonymous
+RW → `mprotect` RX mapping executing the 42 stub. A 2026-12-22 retest on macOS 26.4 had
+the file-backed `mmap(PROT_EXEC)` fail with `EPERM`, while the anonymous RW → `mprotect`
+RX path still mapped and returned 42. These are macOS results, not iOS results.
 
 ## What this does not establish
 
