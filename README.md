@@ -69,5 +69,5 @@ For LFI, the actual code and data must fit the addressing model, runtime trampol
 
 - Synthetic ELF structure: deterministic fixture, testable without an Apple toolchain.
 - Apple build and macOS results: see Actions and logs.
-- Physical iOS device results: pending until a signed, debugger-detached run is recorded.
+- Physical iOS device results: see [DEVICE-RESULTS.md](DEVICE-RESULTS.md) for the debugger-detached device run and its limits.
 - No changes submitted to upstream LLVM or LFI yet.

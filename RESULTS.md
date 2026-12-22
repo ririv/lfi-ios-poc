@@ -1,5 +1,7 @@
 # Initial observations — 2026-12-18
 
+Later physical-device measurements are recorded in [DEVICE-RESULTS.md](DEVICE-RESULTS.md).
+
 Source: [GitHub Actions run 4](https://github.com/ririv/lfi-ios-poc/actions/runs/50212238070), code commit [de2e038](https://github.com/ririv/lfi-ios-poc/commit/de2e038cfd30c9a0ab184cb8c5aa60737e04a333). The macOS arm64 runner used Xcode 16.4 / iOS 18.5 SDK. All workflow steps completed successfully; individual exploratory outcomes are distinguished below.
 
 ## macOS (actual execution, ad-hoc-signed controls)
@@ -23,7 +25,7 @@ The large-layout experiments suggest a possible **aggregate image span** boundar
 
 - Native simulator and arm64 device targets compiled successfully with code signing disabled in CI.
 - The linked iOS device fixtures exhibit the same static size observations: 0 for the exact 4 GiB single zerofill, four 1 GiB segments for the chunks, 0xffffc000 for the almost-4-GiB variant, and 0xfffc0000 for the fit variant.
-- The physical-device run has not yet been performed. Neither the iOS linker output nor macOS execution establishes iOS's code-signing, dyld behavior or sandbox isolation.
+- The initial physical-device run has since been performed; see [DEVICE-RESULTS.md](DEVICE-RESULTS.md). Neither the iOS linker output nor macOS execution establishes iOS's code-signing, dyld behavior or sandbox isolation on its own.
 
 ## Next: physical device
 
