@@ -1,6 +1,6 @@
 # Initial observations — 2026-12-18
 
-Later physical-device measurements are recorded in [DEVICE-RESULTS.md](DEVICE-RESULTS.md).
+Later physical-device measurements are recorded in [DEVICE-RESULTS.md](DEVICE-RESULTS.md), with a summary in [FINDINGS.md](FINDINGS.md) and reproduction steps in [DEVICE-VERIFICATION.md](DEVICE-VERIFICATION.md).
 
 Source: [GitHub Actions run 4](https://github.com/ririv/lfi-ios-poc/actions/runs/50212238070), code commit [de2e038](https://github.com/ririv/lfi-ios-poc/commit/de2e038cfd30c9a0ab184cb8c5aa60737e04a333). The macOS arm64 runner used Xcode 16.4 / iOS 18.5 SDK. All workflow steps completed successfully; individual exploratory outcomes are distinguished below.
 

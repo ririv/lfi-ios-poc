@@ -1,5 +1,8 @@
 # Physical iOS device results — 2026-12-21 and 2026-12-25
 
+Summary and implications: [FINDINGS.md](FINDINGS.md). Step-by-step reproduction:
+[DEVICE-VERIFICATION.md](DEVICE-VERIFICATION.md).
+
 These are measurements from a normal, non-jailbroken iPhone 17 Pro (`iPhone18,1`) running
 iOS 27.2.1 (`24B156`), 16 KiB pages. The app was a Release arm64 build (Xcode 26.6,
 iOS 26.5 SDK) signed with a development identity and using only the standard development
@@ -174,11 +177,9 @@ while the anonymous RW → `mprotect` RX path still mapped and returned 42.
 
 ## Reproduce
 
-The probe app writes its persistent log to `Documents/probe.log`. Probes are selected at
-launch through environment variables (for example
-`LFI_DEVICE_PROBE=alias-aligned`, `LFI_DEVICE_PROBE=dual`,
-`LFI_DEVICE_PROBE=file|copy|file-exec|copy-exec`,
-`LFI_DEVICE_PROBE=diag` with `LFI_DIAG=map|regions-big|range-create|...`); logs were
-retrieved with `xcrun devicectl device copy from`. CLI equivalents for most probes exist
-under `Sources/cli.c`. Device logs and detailed local reports are kept outside this
-repository because they can contain build-machine and device identifiers.
+See [DEVICE-VERIFICATION.md](DEVICE-VERIFICATION.md) for the full build, signing, install,
+probe-trigger, log-retrieval, and crash-report instructions. The app writes its persistent
+log to `Documents/probe.log`; each launch appends a `SESSION` block. Probes can be selected
+with `LFI_DEVICE_PROBE=...` (and `LFI_DIAG=...` for `diag`) when launched through
+`devicectl`. Raw logs and crash reports from these runs are kept outside this repository
+because they can contain build-machine and device identifiers.
