@@ -1,4 +1,4 @@
-# Physical iOS device results — 2026-12-21
+# Physical iOS device results — 2026-12-21 and 2026-12-25
 
 These are measurements from a normal, non-jailbroken iPhone 17 Pro (`iPhone18,1`) running
 iOS 27.2.1 (`24B156`), 16 KiB pages. The app was a Release arm64 build (Xcode 26.6,
@@ -12,7 +12,8 @@ modification, no private code-signing API and no deliberate dereference of a gua
 
 This file records what these probes observed on this device and OS. It is not a complete LFI
 implementation, an isolation claim, or an App Store acceptance claim. Code:
-`9ba395f`, `0238cee`, `8a21d81` (the device probes and diagnostics under `Sources/`).
+`9ba395f`, `0238cee`, `8a21d81`, `ed27ace` (the device probes and diagnostics under
+`Sources/`). The ELF probes were run on 2026-12-25 with commit `ed27ace`.
 
 ## Signed frameworks and large Mach-O layouts
 
@@ -114,14 +115,52 @@ TLS, host calls, or full LFI code.
 
 ## ELF on iOS
 
-The unsigned-ELF mapping/execution probes have **not** been run on this device yet, so
-the question in
-[lfi-project/lfi-runtime#31](https://github.com/lfi-project/lfi-runtime/issues/31)
-about keeping the ELF loader on iOS remains open. macOS controls: the 2026-12-18 CI run
-(macOS 15 / Xcode 16.4) recorded both a file-backed `r-x` mapping and an anonymous
-RW → `mprotect` RX mapping executing the 42 stub. A 2026-12-22 retest on macOS 26.4 had
-the file-backed `mmap(PROT_EXEC)` fail with `EPERM`, while the anonymous RW → `mprotect`
-RX path still mapped and returned 42. These are macOS results, not iOS results.
+Tested on 2026-12-25 on the same iPhone 17 Pro / iOS 27.2.1 with the device unlocked, no
+debugger, and the ELF-enabled build (`ed27ace`) signed with a standard wildcard
+development profile. The app carried no JIT/dynamic-code entitlement beyond
+`get-task-allow`.
+
+| Probe | Observed |
+| --- | --- |
+| `LFI_DEVICE_PROBE=file` | File-backed `mmap(fd, PROT_READ|PROT_EXEC)` failed: `MMAP_RX_FAIL errno=1 Operation not permitted` (`EPERM`). No mapping was created. |
+| `LFI_DEVICE_PROBE=file-exec` | Same `EPERM`; execution was never reached. |
+| `LFI_DEVICE_PROBE=copy` | Anonymous RW `mmap`, copy of the 8-byte stub, then `mprotect(PROT_READ|PROT_EXEC)` returned success. However, `vm_region` reported `prot=r-- max=rw-`: the page never had execute permission. |
+| `LFI_DEVICE_PROBE=copy-exec` | Same `prot=r-- max=rw-` mapping; the log reached `ABOUT_TO_EXECUTE` and the app terminated. The device crash report for that launch (`LFIProbe-2026-12-25-120147.ips`) records `EXC_BAD_ACCESS`, subtype `KERN_PROTECTION_FAILURE at 0x100ad4000` (the ELF code page), signal `SIGKILL`, termination namespace `CODESIGNING`, indicator `Invalid Page`. |
+
+Excerpts:
+
+```text
+DEVICE_PROBE file traced=no
+BEGIN ELF mode=file-backed RX execute=no
+MMAP_RX_FAIL errno=1 Operation not permitted
+DEVICE_PROBE_DONE file
+
+DEVICE_PROBE copy traced=no
+BEGIN ELF mode=anonymous RW then RX execute=no
+RX_MAPPING_OK (not proof of execution)
+  ELF code addr=0x10027c000 region=0x10027c000+0x4000 prot=r-- max=rw-
+END ELF
+DEVICE_PROBE_DONE copy
+
+DEVICE_PROBE copy-exec traced=no
+BEGIN ELF mode=anonymous RW then RX execute=yes
+RX_MAPPING_OK (not proof of execution)
+  ELF code addr=0x100ad4000 region=0x100ad4000+0x4000 prot=r-- max=rw-
+ABOUT_TO_EXECUTE (a termination here is a distinct result)
+```
+
+So in this signing configuration on this OS, unsigned file-backed executable mappings are
+refused, and anonymous pages cannot acquire executable permission: `mprotect` reports
+success but leaves `r--` / `max=rw-`, and jumping to the page terminates the app. The
+existing ELF loader, which needs to map executable pages dynamically, is therefore not
+viable on this iOS device without a dynamic-code/JIT capability. This supports moving
+executable code on iOS to signed Mach-O. (Whether an app with a special JIT entitlement
+could change this was not tested.)
+
+macOS controls: the 2026-12-18 CI run (macOS 15 / Xcode 16.4) recorded both a file-backed
+`r-x` mapping and an anonymous RW → `mprotect` RX mapping executing the 42 stub. A
+2026-12-22 retest on macOS 26.4 had the file-backed `mmap(PROT_EXEC)` fail with `EPERM`,
+while the anonymous RW → `mprotect` RX path still mapped and returned 42.
 
 ## What this does not establish
 
@@ -138,6 +177,7 @@ RX path still mapped and returned 42. These are macOS results, not iOS results.
 The probe app writes its persistent log to `Documents/probe.log`. Probes are selected at
 launch through environment variables (for example
 `LFI_DEVICE_PROBE=alias-aligned`, `LFI_DEVICE_PROBE=dual`,
+`LFI_DEVICE_PROBE=file|copy|file-exec|copy-exec`,
 `LFI_DEVICE_PROBE=diag` with `LFI_DIAG=map|regions-big|range-create|...`); logs were
 retrieved with `xcrun devicectl device copy from`. CLI equivalents for most probes exist
 under `Sources/cli.c`. Device logs and detailed local reports are kept outside this
